@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "sqli_internal.h"
 #include "sqli_charset.h"
+#include "sqli_clock.h"
 
 #include "sqli_tcp.h"
 #include "sqli_tls.h"
@@ -12,7 +13,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
-#include <time.h>
 #include <fcntl.h>
 
 /* ----------------------------------------------------------------
@@ -581,11 +581,13 @@ static sqli_status do_pam_handshake(sqli_conn_t *c)
     return SQLI_OK;
 }
 
-static inline double hs_time_now(void)
+static bool hs_time_now(double *milliseconds)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+    if (sqli_clock_monotonic_ms(milliseconds))
+        return true;
+    sqli_log(SQLI_LOG_WARN,
+             "handshake clock read failed; omitting timing diagnostics");
+    return false;
 }
 
 /* ----------------------------------------------------------------
@@ -617,7 +619,8 @@ sqli_status sqli_connect(sqli_conn_t *c, const sqli_connect_params *params)
     double hs_t0 = 0.0, hs_t_sock = 0.0, hs_t_conacc = 0.0;
     double hs_t_proto = 0.0, hs_t_info = 0.0, hs_t_dbopen = 0.0;
     bool hs_timing = (getenv("SQLI_HANDSHAKE_TIMING") != NULL);
-    if (hs_timing) hs_t0 = hs_time_now();
+    if (hs_timing)
+        hs_timing = hs_time_now(&hs_t0);
 
     sqli_status rc = SQLI_OK;
     ssize_t sent;
@@ -711,7 +714,8 @@ c->fetch_buf_size = parse_u32_env_local("SQLI_FETCH_BUFSIZE", 4194304u, 1024u, 1
         goto out;
 
     sqli_log(SQLI_LOG_INFO, "connected, starting SQLI handshake");
-    if (hs_timing) hs_t_sock = hs_time_now();
+    if (hs_timing)
+        hs_timing = hs_time_now(&hs_t_sock);
 
     const char *transport = use_unix_socket ? "ipcstr" : "tlitcp";
 
@@ -932,7 +936,8 @@ c->fetch_buf_size = parse_u32_env_local("SQLI_FETCH_BUFSIZE", 4194304u, 1024u, 1
             sqli_log(SQLI_LOG_INFO, "CONACC parsed, cap_1=%d", c->caps.cap_1);
         }
     }
-    if (hs_timing) hs_t_conacc = hs_time_now();
+    if (hs_timing)
+        hs_timing = hs_time_now(&hs_t_conacc);
 
     /* Step 5: SQ_PROTOCOLS capability exchange
      * Client sends: opcode(2) + len(2) + 9 capability bytes + 1 pad + SQ_EOT(2)
@@ -942,7 +947,8 @@ c->fetch_buf_size = parse_u32_env_local("SQLI_FETCH_BUFSIZE", 4194304u, 1024u, 1
     rc = do_sq_protocols(c);
     if (rc != SQLI_OK)
         goto out;
-    if (hs_timing) hs_t_proto = hs_time_now();
+    if (hs_timing)
+        hs_timing = hs_time_now(&hs_t_proto);
 
     /* Step 6: PAM handshake if required.
      *
@@ -1063,7 +1069,8 @@ c->fetch_buf_size = parse_u32_env_local("SQLI_FETCH_BUFSIZE", 4194304u, 1024u, 1
         }
     }
     sqli_log(SQLI_LOG_INFO, "SQ_INFO exchange complete");
-    if (hs_timing) hs_t_info = hs_time_now();
+    if (hs_timing)
+        hs_timing = hs_time_now(&hs_t_info);
 
     /* Step 8: Send SQ_DBOPEN (Bug #9) */
     c->state = SQLI_CONN_DBOPEN;
@@ -1155,8 +1162,9 @@ c->fetch_buf_size = parse_u32_env_local("SQLI_FETCH_BUFSIZE", 4194304u, 1024u, 1
     c->state = SQLI_CONN_READY;
     c->database_open = 1;
     sqli_log(SQLI_LOG_INFO, "connection ready, database: %s", db_name);
+    if (hs_timing)
+        hs_timing = hs_time_now(&hs_t_dbopen);
     if (hs_timing) {
-        hs_t_dbopen = hs_time_now();
         fprintf(stderr,
             "[HS_TIMING] proto=%-6s total=%5.2fms (sock=%5.2fms conacc=%5.2fms proto=%5.2fms info=%5.2fms dbopen=%5.2fms)\n",
             transport,

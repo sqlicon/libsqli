@@ -108,6 +108,7 @@ add_library(sqli STATIC
 )
 if (NOT WIN32)
     target_sources(sqli PRIVATE
+        ${SQLI_SRC_DIR}/sqli_clock_posix.c
         ${SQLI_SRC_DIR}/sqli_charset_posix.c
         ${SQLI_SRC_DIR}/sqli_tcp_posix.c
         ${SQLI_SRC_DIR}/sqli_cancel_posix.c
@@ -115,6 +116,7 @@ if (NOT WIN32)
     )
 else()
     target_sources(sqli PRIVATE
+        ${SQLI_SRC_DIR}/sqli_clock_win.c
         ${SQLI_SRC_DIR}/sqli_charset_win.c
         ${SQLI_SRC_DIR}/sqli_tcp_win.c
         ${SQLI_SRC_DIR}/sqli_cancel_stub.c
@@ -198,6 +200,19 @@ if (SQLI_BUILD_TESTS)
     endif()
 
     enable_testing()
+    add_executable(sqli_clock_test ${SQLI_TEST_DIR}/test_clock.c ${UNITY_SRC})
+    target_include_directories(sqli_clock_test PRIVATE ${SQLI_SRC_DIR} ${unity_SOURCE_DIR}/src)
+    target_link_libraries(sqli_clock_test PRIVATE sqli)
+    add_test(NAME sqli_clock COMMAND sqli_clock_test)
+    if (WIN32)
+        set(SQLI_CLOCK_FAILURE_TEST ${SQLI_TEST_DIR}/test_clock_failure_win.c)
+    else()
+        set(SQLI_CLOCK_FAILURE_TEST ${SQLI_TEST_DIR}/test_clock_failure_posix.c)
+    endif()
+    add_executable(sqli_clock_failure_test ${SQLI_CLOCK_FAILURE_TEST} ${UNITY_SRC})
+    target_include_directories(sqli_clock_failure_test PRIVATE ${SQLI_SRC_DIR} ${unity_SOURCE_DIR}/src)
+    add_test(NAME sqli_clock_failure COMMAND sqli_clock_failure_test)
+
     add_test(NAME sqli_unit COMMAND sqli_test)
 
     if (NOT WIN32)
