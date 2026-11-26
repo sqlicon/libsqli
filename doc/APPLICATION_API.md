@@ -140,3 +140,52 @@ See [the cancellation API](CANCELLATION_API.md) for the prepared-DML subset.
 `sqli_pool_destroy()` now returns sqli_status: check lease rejection and transport
 cleanup errors. Failed release retains the lease; failed teardown retains the
 pool for a destruction retry. Recompile consumers for this experimental change.
+
+## Server parameter descriptions and generated keys
+
+`sqli_stmt_describe_parameters()` performs an explicit server request and returns
+an owned `sqli_descriptor_t` snapshot. Parameter fields are separate from output
+columns. Use the existing descriptor getters, including decimal and temporal
+qualifier getters, and release the snapshot with `sqli_descriptor_release()`.
+The snapshot survives statement destruction. The operation requires a ready
+connection and no open cursor, and must be synchronized with connection use.
+It does not change the statement's bindings or its locally counted placeholders.
+
+`sqli_prepare_generated_keys()` prepares a statement requesting all generated
+columns. After successful `sqli_execute()`, `sqli_stmt_generated_keys()` borrows
+a buffered result. Iterate it with `sqli_result_fetch()` and normal typed getters.
+Do not destroy this result: re-execution, statement close or destruction ends
+its lifetime. Re-execution clears old key rows. A missing key descriptor returns
+NULL; a present descriptor with zero rows is an empty result. Existing SERIAL
+and SERIAL8 scalar accessors remain available independently of this opt-in path.
+
+## Explicit buffered INSERT cursors
+
+`sqli_insert_cursor_open(conn, sql, buffer_bytes, &cursor)` prepares and opens a
+cursor with a bounded client buffer. Initial support covers positional INTEGER,
+SMALLINT and fixed CHAR parameters, including SQL NULL and locale conversion.
+Unsupported column types fail with `SQLI_UNSUPPORTED` before opening the cursor.
+Variable-width insert rows, LOB streaming and generated-key collection are not
+part of this initial cursor API; ordinary bindings and statement batches remain
+available for those application paths.
+
+Borrow the binding statement with `sqli_insert_cursor_statement()`, then use
+`sqli_bind_*()` and `sqli_insert_cursor_put()`. The borrowed statement is owned by
+the cursor: do not execute, close or destroy it. PUT copies values locally and
+never sends or implicitly flushes. A full buffer returns `SQLI_LIMIT_EXCEEDED`
+without adding the row; explicitly flush and retry that PUT. Individual row and
+batch limits are checked before narrowing wire lengths and counts.
+
+`sqli_insert_cursor_flush()` reports submitted rows and, when known, the server's
+inserted-row count. A failed flush can have inserted a prefix of the batch. Check
+its status, `rows_known`, `rows_inserted` and the connection's SQL/ISAM diagnostic.
+An attempted batch is consumed and never automatically retried. A failed cursor
+rejects more PUT/FLUSH calls. An incomplete response discards the connection;
+transaction commit or rollback is never inferred. Commit/rollback boundaries
+invalidate the open insert cursor. Destroy it before returning its connection.
+Destruction discards unsent rows and does not implicitly flush them.
+
+The live regression covers three successful rows followed by a three-row batch
+with a duplicate in its second row. The server confirms one inserted row before
+the error; an independent query confirms four total rows. The exact duplicate
+SQLCODE depends on server/index behavior (the tested server returned -239/-100).

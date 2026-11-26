@@ -52,3 +52,17 @@ now have private POSIX implementation and deterministic tests. TLS and plain TCP
 live probes verify safe disposal, pool handoff and suppressed post-terminal sends.
 Public prepared-DML integration is available. SELECT/FETCH/LOB phase support
 and bounded cleanup deadlines remain implementation gates. See the lifecycle document for the precise scope and limitations.
+
+## November 2026 maintainer review
+
+Prepared-execute tail latency is corrected, with complete response-boundary and
+fragmentation tests. Negotiated tuple/fetch/descriptor widths are used explicitly.
+Input-parameter descriptors and opt-in generated-key results are public APIs.
+A bounded fixed-row INSERT cursor implements the supplied INTEGER/CHAR PUT/FLUSH
+workload, SMALLINT and NULL values, including server-confirmed partial failure.
+See [application contracts](APPLICATION_API.md) and [wire details](PROTOCOL.md).
+
+Remaining separate features: variable-row PUT (133), SBBIND/LOB bulk transfers,
+automatic statement release, additional fetch-array controls and arbitrary
+requested generated-key column lists. Existing HOLD/SCROLL support is retained.
+XA, security plugins and catalog work are not introduced by this iteration.

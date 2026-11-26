@@ -568,24 +568,11 @@ static sqli_status receive_descriptor_string(sqli_conn_t *conn, int fd,
     return rc;
 }
 
-static sqli_status receive_descriptor_field(sqli_conn_t *conn, int fd,
-                                             sqli_descriptor_t *descriptor, size_t index)
+static sqli_status receive_extended_field(sqli_conn_t *conn, int fd,
+                                           sqli_descriptor_t *descriptor,
+                                           sqli_descriptor_field_t *field)
 {
-    sqli_descriptor_field_t *field = &descriptor->fields[index];
-    sqli_status rc = read_be32(conn, fd, &field->field_index);
-    if (rc != SQLI_OK) return rc;
-    rc = read_be32(conn, fd, &field->tuple_offset);
-    if (rc != SQLI_OK) return rc;
-    rc = read_be16(conn, fd, &field->type_raw);
-    if (rc != SQLI_OK) return rc;
-    if (!descriptor->info.extended) {
-        uint16_t length;
-        rc = read_be16(conn, fd, &length);
-        if (rc == SQLI_OK)
-            field->encoded_length = length;
-        return rc;
-    }
-    rc = read_be32(conn, fd, &field->extended_info);
+    sqli_status rc = read_be32(conn, fd, &field->extended_info);
     if (rc != SQLI_OK) return rc;
     rc = receive_descriptor_string(conn, fd, descriptor, &field->type_owner);
     if (rc != SQLI_OK) return rc;
@@ -598,6 +585,39 @@ static sqli_status receive_descriptor_field(sqli_conn_t *conn, int fd,
     rc = read_be32(conn, fd, &field->source_type);
     if (rc != SQLI_OK) return rc;
     return read_be32(conn, fd, &field->encoded_length);
+}
+
+static sqli_status receive_descriptor_field(sqli_conn_t *conn, int fd,
+                                             sqli_descriptor_t *descriptor, size_t index)
+{
+    sqli_descriptor_field_t *field = &descriptor->fields[index];
+    sqli_status rc;
+    if (conn != NULL && conn->caps.narrow_descriptor_names) {
+        uint16_t index;
+        rc = read_be16(conn, fd, &index);
+        if (rc == SQLI_OK) field->field_index = index;
+    } else {
+        rc = read_be32(conn, fd, &field->field_index);
+    }
+    if (rc != SQLI_OK) return rc;
+    if (conn != NULL && conn->caps.narrow_descriptor_offsets) {
+        uint16_t offset;
+        rc = read_be16(conn, fd, &offset);
+        if (rc == SQLI_OK) field->tuple_offset = offset;
+    } else {
+        rc = read_be32(conn, fd, &field->tuple_offset);
+    }
+    if (rc != SQLI_OK) return rc;
+    rc = read_be16(conn, fd, &field->type_raw);
+    if (rc != SQLI_OK) return rc;
+    if (!descriptor->info.extended) {
+        uint16_t length;
+        rc = read_be16(conn, fd, &length);
+        if (rc == SQLI_OK)
+            field->encoded_length = length;
+        return rc;
+    }
+    return receive_extended_field(conn, fd, descriptor, field);
 }
 
 static void descriptor_legacy_columns(const sqli_descriptor_t *descriptor, sqli_column_info *columns)
@@ -667,12 +687,19 @@ static sqli_status receive_describe(int fd, sqli_result_t *result, sqli_conn_t *
     if (rc != SQLI_OK) return rc;
     rc = read_be32(conn, fd, &info.cost_raw);
     if (rc != SQLI_OK) return rc;
-    rc = read_be16(conn, fd, &info.tuple_size);
+    if (conn != NULL && conn->caps.large_tuple_mode) {
+        rc = read_be32(conn, fd, &info.tuple_size);
+    } else {
+        uint16_t tuple_size;
+        rc = read_be16(conn, fd, &tuple_size);
+        if (rc == SQLI_OK)
+            info.tuple_size = tuple_size;
+    }
     if (rc != SQLI_OK) return rc;
     rc = read_be16(conn, fd, &fields);
     if (rc != SQLI_OK) return rc;
     info.field_count = fields;
-    if (info.extended) {
+    if (info.extended && (conn == NULL || !conn->caps.narrow_descriptor_names)) {
         rc = read_be32(conn, fd, &names_length);
     } else {
         uint16_t length;
@@ -726,6 +753,49 @@ cleanup:
     return rc;
 }
 
+static sqli_status receive_input_describe(int fd, sqli_result_t *result, sqli_conn_t *conn)
+{
+    uint16_t count, flags = 0;
+    sqli_status rc = read_be16(conn, fd, &count);
+    if (rc != SQLI_OK) return rc;
+    if (count > INT16_MAX) return SQLI_LIMIT_EXCEEDED;
+    if (count != 0 && conn != NULL && conn->caps.named_parameters) {
+        rc = read_be16(conn, fd, &flags);
+        if (rc != SQLI_OK) return rc;
+        if ((flags & 1u) != 0) {
+            uint16_t argument_count;
+            rc = read_be16(conn, fd, &argument_count);
+            if (rc != SQLI_OK) return rc;
+        }
+    }
+    sqli_descriptor_info_t info = {
+        .field_count = count, .extended = true, .input_parameters = true
+    };
+    sqli_descriptor_t *descriptor = NULL;
+    rc = sqli_descriptor_create(&info, &descriptor);
+    if (rc != SQLI_OK) return rc;
+    for (size_t i = 0; i < count; ++i) {
+        sqli_descriptor_field_t *field = &descriptor->fields[i];
+        if ((flags & 1u) != 0) {
+            uint8_t argument_flags;
+            rc = read_exact(conn, fd, &argument_flags, 1);
+            if (rc != SQLI_OK) goto cleanup;
+            rc = receive_descriptor_string(conn, fd, descriptor, &field->name);
+            if (rc != SQLI_OK) goto cleanup;
+        }
+        rc = read_be16(conn, fd, &field->type_raw);
+        if (rc != SQLI_OK) goto cleanup;
+        rc = receive_extended_field(conn, fd, descriptor, field);
+        if (rc != SQLI_OK) goto cleanup;
+    }
+    sqli_descriptor_release(result->input_descriptor);
+    result->input_descriptor = descriptor;
+    return SQLI_OK;
+cleanup:
+    sqli_descriptor_release(descriptor);
+    return rc;
+}
+
 /* ----------------------------------------------------------------
  * TUPLE (opcode 14) — parse row data
  * ---------------------------------------------------------------- */
@@ -739,8 +809,14 @@ static sqli_status receive_tuple(int fd, sqli_result_t *r, sqli_conn_t *conn)
     rc = read_be16(conn, fd, &warnings);
     if (rc != SQLI_OK) return rc;
 
-    /* Client reads TUPLE size as 4-byte int */
-    rc = read_be32(conn, fd, &tuple_size);
+    if (conn != NULL && conn->caps.narrow_tuple) {
+        uint16_t size;
+        rc = read_be16(conn, fd, &size);
+        if (rc == SQLI_OK)
+            tuple_size = size;
+    } else {
+        rc = read_be32(conn, fd, &tuple_size);
+    }
     if (rc != SQLI_OK) return rc;
     if (tuple_size > SQLI_MAX_TUPLE_BYTES) {
         if (conn != NULL) {
@@ -932,8 +1008,10 @@ static sqli_status receive_done(int fd, sqli_result_t *r, sqli_conn_t *conn)
         }
         if (next_op == SQLI_SQ_EOT) {
             uint16_t op = 0;
-            if (read_be16(conn, fd, &op) != SQLI_OK) break;
-            continue;
+            rc = read_be16(conn, fd, &op);
+            if (rc != SQLI_OK) return rc;
+            r->saw_eot = true;
+            break;
         }
         break;
     }
@@ -974,6 +1052,9 @@ static sqli_status receive_insertdone(int fd, sqli_conn_t *conn, sqli_result_t *
             next == SQLI_SQ_ERR ||
             next == SQLI_SQ_TUPLE ||
             next == SQLI_SQ_INSERTDONE ||
+            next == SQLI_SQ_PUTERROR ||
+            next == SQLI_SQ_SGKDESCRIBE ||
+            next == SQLI_SQ_SGKTUPLE ||
             next == SQLI_SQ_XACTSTAT ||
             next == SQLI_SQ_EXIT ||
             next == 55 || /* SQ_COST */
@@ -1017,6 +1098,8 @@ int64_t sqli_decode_ifx_int8(const uint8_t *buf10, bool *is_null)
 
 static int sqli_is_likely_opcode(uint16_t v)
 {
+    if (v == SQLI_SQ_PUTERROR || v == SQLI_SQ_IDESCRIBE || v == SQLI_SQ_SGKDESCRIBE || v == SQLI_SQ_SGKTUPLE)
+        return 1;
     return v == SQLI_SQ_DBOPEN_FLAGS ||
            v == SQLI_SQ_COMMAND || v == SQLI_SQ_PREPARE || v == SQLI_SQ_ID ||
            v == SQLI_SQ_BIND || v == SQLI_SQ_EXECUTE || v == SQLI_SQ_DESCRIBE ||
@@ -1075,20 +1158,26 @@ sqli_status sqli_receive_error(sqli_conn_t *conn, int fd, sqli_result_t *r)
     int remove64k = (conn != NULL && conn->caps.remove_64k_limit);
 
     if (sqlcode == -619) {
-        drain_bytes(conn, fd, remove64k ? 6 : 4);
-        read_str(conn, fd, msg, sizeof(msg));
+        rc = drain_bytes(conn, fd, remove64k ? 6 : 4);
+        if (rc != SQLI_OK) return rc;
+        rc = read_str(conn, fd, msg, sizeof(msg));
+        if (rc != SQLI_OK) return rc;
         sqli_log(SQLI_LOG_ERROR, "ERROR -619: %s", msg);
     } else if (sqlcode == -368) {
         sqli_log(SQLI_LOG_ERROR, "ERROR -368 (no message)");
     } else if (sqlcode == 0 || sqlcode == -937 || sqlcode == 100) {
-        read_exact(conn, fd, (uint8_t *)sqlstate, 5);
+        rc = read_exact(conn, fd, (uint8_t *)sqlstate, 5);
+        if (rc != SQLI_OK) return rc;
         sqlstate[5] = '\0';
-        read_str(conn, fd, msg, sizeof(msg));
+        rc = read_str(conn, fd, msg, sizeof(msg));
+        if (rc != SQLI_OK) return rc;
         sqli_log(SQLI_LOG_ERROR, "ERROR %d [%s]: %s (isamcode=%d)",
                  sqlcode, sqlstate, msg, isamcode);
     } else {
-        drain_bytes(conn, fd, remove64k ? 4 : 2);
-        read_str(conn, fd, msg, sizeof(msg));
+        rc = drain_bytes(conn, fd, remove64k ? 4 : 2);
+        if (rc != SQLI_OK) return rc;
+        rc = read_str(conn, fd, msg, sizeof(msg));
+        if (rc != SQLI_OK) return rc;
         sqli_log(SQLI_LOG_ERROR, "ERROR %d isamcode=%d: %s",
                  sqlcode, isamcode, msg);
     }
@@ -1113,7 +1202,9 @@ sqli_status sqli_receive_error(sqli_conn_t *conn, int fd, sqli_result_t *r)
     }
     if (peek_n >= 2 && peek_bytes[0] == 0 && peek_bytes[1] == SQLI_SQ_EOT) {
         uint16_t eot_op = 0;
-        (void)read_be16(conn, fd, &eot_op);
+        rc = read_be16(conn, fd, &eot_op);
+        if (rc != SQLI_OK) return rc;
+        r->saw_eot = true;
     }
 
     r->eof = 1;
@@ -1205,6 +1296,34 @@ sqli_status sqli_receive_dispatch(int fd, sqli_result_t *result, sqli_conn_t *co
         case SQLI_SQ_DESCRIBE: /* 8 */
             rc = receive_describe(fd, result, conn);
             break;
+        case SQLI_SQ_IDESCRIBE:
+            rc = receive_input_describe(fd, result, conn);
+            break;
+        case SQLI_SQ_SGKDESCRIBE:
+            if (result->generated_keys == NULL) {
+                result->generated_keys = calloc(1, sizeof(*result->generated_keys));
+                if (result->generated_keys == NULL) {
+                    rc = SQLI_ALLOC_FAIL;
+                    goto out;
+                }
+                result->generated_keys->owner_conn = conn;
+                result->generated_keys->commit_epoch = conn != NULL ? conn->commit_epoch : 0;
+                result->generated_keys->rollback_epoch = conn != NULL ? conn->rollback_epoch : 0;
+            }
+            sqli_result_clear_rows(result->generated_keys);
+            rc = receive_describe(fd, result->generated_keys, conn);
+            /* This is a buffered auxiliary result, never a server cursor. */
+            result->generated_keys->stmt_id = -1;
+            result->generated_keys->eof = 1;
+            break;
+        case SQLI_SQ_SGKTUPLE:
+            if (result->generated_keys == NULL || result->generated_keys->descriptor == NULL) {
+                rc = SQLI_PROTO_ERROR;
+                goto out;
+            }
+            rc = receive_tuple(fd, result->generated_keys, conn);
+            result->generated_keys->eof = 1;
+            break;
         case SQLI_SQ_TUPLE: /* 14 */
             rc = receive_tuple(fd, result, conn);
             break;
@@ -1218,9 +1337,25 @@ sqli_status sqli_receive_dispatch(int fd, sqli_result_t *result, sqli_conn_t *co
         }
         case SQLI_SQ_DONE: /* 15 */
             rc = receive_done(fd, result, conn);
+            if (rc == SQLI_OK && result->require_eot && !result->saw_eot)
+                result->eof = 0;
             break;
+        case SQLI_SQ_PUTERROR:
+        {
+            uint32_t inserted;
+            rc = read_be32(conn, fd, &inserted);
+            if (rc != SQLI_OK) goto out;
+            result->rows_affected = inserted;
+            result->saw_insert_error = true;
+        }
+            /* PUTERROR has a row count followed by the ordinary error payload. */
+            /* fall through */
         case SQLI_SQ_ERR: /* 13 */
             rc = sqli_receive_error(conn, fd, result);
+            if (result->require_eot && result->saw_error && !result->saw_eot && rc == SQLI_PROTO_ERROR) {
+                result->eof = 0;
+                rc = SQLI_OK;
+            }
             break;
         case SQLI_SQ_CLOSE: /* SQ_CLOSE — acknowledged */
             sqli_log(SQLI_LOG_DEBUG, "dispatch: SQ_CLOSE ack");
@@ -1230,6 +1365,11 @@ sqli_status sqli_receive_dispatch(int fd, sqli_result_t *result, sqli_conn_t *co
             continue;
         case SQLI_SQ_EOT: /* 12 — message-group separator, not end-of-results */
         {
+            result->saw_eot = true;
+            if (result->require_eot) {
+                result->eof = 1;
+                continue;
+            }
             uint8_t b = 0;
             ssize_t rn = buffered_peek_byte(conn, fd, &b);
             if (rn <= 0)
@@ -1390,6 +1530,8 @@ sqli_status sqli_receive_dispatch(int fd, sqli_result_t *result, sqli_conn_t *co
     rc = SQLI_OK;
 
 out:
+    if (rc == SQLI_OK && result->saw_error)
+        rc = SQLI_PROTO_ERROR;
     return rc;
 }
 

@@ -457,6 +457,18 @@ static sqli_status do_sq_protocols(sqli_conn_t *c)
         }
     }
 
+    enum { protocol_header_size = 4, requested_protocol_bytes = 9 };
+    for (size_t i = 0; i < to_read && i < requested_protocol_bytes; ++i)
+        server_protocols[i] &= proto_req[protocol_header_size + i];
+
+    /* Tuple payloads and fetch buffers use the shared wide-length capability.
+     * The later large_tuple_mode bit affects DESCRIBE tuple sizes only. */
+    c->caps.narrow_tuple = proto_len < 4 || !(server_protocols[3] & 0x04);
+    c->caps.narrow_fetch = c->caps.narrow_tuple;
+    c->caps.narrow_descriptor_offsets = c->caps.narrow_tuple;
+    c->caps.narrow_descriptor_names = proto_len < 7 || !(server_protocols[6] & 0x20);
+    c->caps.named_parameters = proto_len >= 7 && (server_protocols[6] & 0x08);
+
     /* Parse capability bits */
     if (proto_len >= 6)
         c->caps.has_pam        = (server_protocols[5] & 0x08) != 0;

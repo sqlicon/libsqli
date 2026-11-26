@@ -6,6 +6,7 @@
 #include "sqli_internal.h"
 #include "sqli_cancel.h"
 #include "sqli_protocol_internal.h"
+#include "sqli_descriptor_internal.h"
 
 #include "sqli_tcp.h"
 #include "sqli_log.h"
@@ -274,8 +275,8 @@ static int sqli_sql_is_read_only(const char *sql)
  * The DESCRIBE frame carries stmt_id at bytes [2..3].
  * ---------------------------------------------------------------- */
 
-sqli_status sqli_prepare(sqli_conn_t *conn, const char *sql,
-                         int *param_count, sqli_stmt_t **stmt)
+static sqli_status prepare_statement(sqli_conn_t *conn, const char *sql,
+                                      int *param_count, sqli_stmt_t **stmt, bool keys)
 {
     if (conn == NULL || sql == NULL || stmt == NULL)
         return SQLI_INVALID_STATE;
@@ -294,7 +295,7 @@ sqli_status sqli_prepare(sqli_conn_t *conn, const char *sql,
     int nph = 0;
     for (const char *cp = sql; *cp; cp++)
         if (*cp == '?') nph++;
-    if (sqli_send_prepare(conn, sql) != SQLI_OK) {
+    if (sqli_send_prepare_keys(conn, sql, keys) != SQLI_OK) {
         set_error_context(conn, "prepare/send", SQLI_SQ_PREPARE);
         set_error(conn, "failed to send PREPARE");
         return SQLI_IO_ERROR;
@@ -303,6 +304,7 @@ sqli_status sqli_prepare(sqli_conn_t *conn, const char *sql,
     /* Receive and parse response via dispatch loop */
     sqli_result_t prep_result;
     memset(&prep_result, 0, sizeof(prep_result));
+    prep_result.require_eot = keys;
 
     sqli_status rc = sqli_receive_dispatch(conn->socket_fd, &prep_result, conn);
     if (rc != SQLI_OK) {
@@ -382,6 +384,64 @@ sqli_status sqli_prepare(sqli_conn_t *conn, const char *sql,
     clear_error(conn);
     *stmt = s;
     return SQLI_OK;
+}
+
+sqli_status sqli_prepare(sqli_conn_t *conn, const char *sql,
+                         int *param_count, sqli_stmt_t **stmt)
+{
+    return prepare_statement(conn, sql, param_count, stmt, false);
+}
+
+sqli_status sqli_prepare_generated_keys(sqli_conn_t *conn, const char *sql,
+                                        int *param_count, sqli_stmt_t **stmt)
+{
+    return prepare_statement(conn, sql, param_count, stmt, true);
+}
+
+sqli_result_t *sqli_stmt_generated_keys(sqli_stmt_t *stmt)
+{
+    if (stmt == NULL || !stmt->result_valid)
+        return NULL;
+    return stmt->result.generated_keys;
+}
+
+sqli_status sqli_stmt_describe_parameters(sqli_stmt_t *stmt, sqli_descriptor_t **out)
+{
+    if (stmt == NULL || out == NULL)
+        return SQLI_INVALID_ARGUMENT;
+    if (stmt->conn == NULL || stmt->conn->state != SQLI_CONN_READY ||
+        stmt->stmt_id < 0 || stmt->cursor_open ||
+        (atomic_load(&stmt->conn->lifecycle) & SQLI_CONN_DISCARDED))
+        return SQLI_INVALID_STATE;
+    const uint16_t id = (uint16_t)stmt->stmt_id;
+    const uint8_t request[] = {0, SQLI_SQ_ID, (uint8_t)(id >> 8), (uint8_t)id,
+        0, SQLI_SQ_CIDESCRIBE, 0, SQLI_SQ_WANTDONE, 0, SQLI_SQ_EOT};
+    clear_error(stmt->conn);
+    set_error_context(stmt->conn, "parameters/describe", SQLI_SQ_CIDESCRIBE);
+    if (sqli_tcp_send(stmt->socket_fd, request, sizeof(request)) != (ssize_t)sizeof(request)) {
+        set_error(stmt->conn, "input parameter description send failed");
+        sqli_status disposal = sqli_conn_discard(stmt->conn);
+        return disposal == SQLI_OK ? SQLI_IO_ERROR : disposal;
+    }
+    sqli_result_t response = {0};
+    response.owner_conn = stmt->conn;
+    response.require_eot = true;
+    sqli_status rc = sqli_receive_dispatch(stmt->socket_fd, &response, stmt->conn);
+    if (rc == SQLI_OK && response.input_descriptor == NULL)
+        rc = SQLI_METADATA_UNAVAILABLE;
+    if (rc == SQLI_OK) {
+        *out = response.input_descriptor;
+        response.input_descriptor = NULL;
+    }
+    bool synchronized = response.saw_eot;
+    sqli_result_cleanup(&response);
+    if (!synchronized) {
+        if (!stmt->conn->error_info.has_error)
+            set_error(stmt->conn, "input parameter description did not complete");
+        sqli_status disposal = sqli_conn_discard(stmt->conn);
+        if (disposal != SQLI_OK) return disposal;
+    }
+    return rc;
 }
 
 sqli_status sqli_prepare_with_retry(sqli_conn_t *conn, const char *sql,
@@ -1137,6 +1197,12 @@ static sqli_status sqli_stmt_send_bind_if_needed(sqli_stmt_t *stmt,
 static void sqli_stmt_prepare_result_for_execute(sqli_stmt_t *stmt)
 {
     sqli_result_clear_rows(&stmt->result);
+    if (stmt->result.generated_keys != NULL) {
+        sqli_result_clear_rows(stmt->result.generated_keys);
+        stmt->result.generated_keys->eof = 1;
+        stmt->result.generated_keys->commit_epoch = stmt->conn->commit_epoch;
+        stmt->result.generated_keys->rollback_epoch = stmt->conn->rollback_epoch;
+    }
     stmt->result.owner_conn = stmt->conn;
     stmt->result.cursor_type = stmt->conn->cursor_type;
     stmt->result.holdability = stmt->conn->holdability;
@@ -1165,6 +1231,8 @@ static sqli_status sqli_stmt_receive_execute_result(sqli_stmt_t *stmt)
     int guard = 0;
     for (;;) {
         stmt->result.eof = 0;
+        stmt->result.require_eot = true;
+        stmt->result.saw_eot = false;
         stmt->result.saw_done = false;
         stmt->result.saw_error = false;
 
@@ -1200,7 +1268,7 @@ static sqli_status sqli_stmt_receive_execute_result(sqli_stmt_t *stmt)
                     pfd.fd = fd;
                     pfd.events = POLLIN;
                     pfd.revents = 0;
-                    int prc = poll(&pfd, 1, 20);
+                    int prc = poll(&pfd, 1, stmt->result.saw_done ? 0 : 20);
                     if (prc <= 0 || !(pfd.revents & POLLIN))
                         break;
                 }
@@ -1213,12 +1281,15 @@ static sqli_status sqli_stmt_receive_execute_result(sqli_stmt_t *stmt)
                 tail.saw_error = false;
                 sqli_status drc = sqli_receive_dispatch(fd, &tail, stmt->conn);
                 sqli_result_cleanup(&tail);
-                if (drc != SQLI_OK)
+                if (drc != SQLI_OK) {
+                    rc = drc;
                     break;
+                }
             }
         }
-        stmt->result_valid = true;
-        clear_error(stmt->conn);
+        stmt->result_valid = rc == SQLI_OK;
+        if (rc == SQLI_OK)
+            clear_error(stmt->conn);
     } else if (!stmt->conn->error_info.has_error) {
         set_error(stmt->conn, "error receiving execute response");
     }
@@ -1449,7 +1520,7 @@ static sqli_status sqli_stmt_execute_select(sqli_stmt_t *stmt)
 
 sqli_status sqli_execute(sqli_stmt_t *stmt)
 {
-    if (stmt == NULL || stmt->conn == NULL ||
+    if (stmt == NULL || stmt->insert_cursor || stmt->conn == NULL ||
         (atomic_load(&stmt->conn->lifecycle) & SQLI_CONN_DISCARDED))
         return SQLI_INVALID_STATE;
 

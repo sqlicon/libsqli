@@ -10,9 +10,10 @@ typedef struct {
     uint16_t statement_type;
     uint16_t statement_id;
     uint32_t cost_raw;
-    uint16_t tuple_size;
+    uint32_t tuple_size;
     size_t field_count;
     bool extended;
+    bool input_parameters;
 } sqli_descriptor_info_t;
 
 /* Lossless receive representation, never part of the public ABI. */

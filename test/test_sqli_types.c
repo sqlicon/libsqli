@@ -517,7 +517,8 @@ void test_execute_prepared_lob_streaming_wire_protocol(void)
         0, 0,              /* warnings */
         0, 0, 0, 1,        /* rows_affected */
         0, 0, 0, 0,        /* rowid */
-        0, 0, 0, 0         /* sqlerrd1 */
+        0, 0, 0, 0,        /* sqlerrd1 */
+        0, SQLI_SQ_EOT
     };
     TEST_ASSERT_EQUAL_INT((int)sizeof(mock_resp),
                           (int)write(sv[1], mock_resp, sizeof(mock_resp)));

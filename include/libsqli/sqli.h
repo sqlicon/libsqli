@@ -745,6 +745,27 @@ sqli_status sqli_result_get_descriptor(const sqli_result_t *result, sqli_descrip
 /** @brief Acquire an owned immutable descriptor reference from a statement.
  * @see sqli_result_get_descriptor for ownership, errors and concurrency. */
 sqli_status sqli_stmt_get_descriptor(const sqli_stmt_t *stmt, sqli_descriptor_t **out);
+/** Query the server for input-parameter metadata of a prepared statement.
+ * Returns an owned immutable snapshot; release it with sqli_descriptor_release.
+ * Requires a ready connection and no open cursor. Synchronize with all uses of
+ * the statement and its connection. Failure preserves *out. This performs I/O.
+ * The fields describe input parameters, independently of result columns.
+ */
+sqli_status sqli_stmt_describe_parameters(sqli_stmt_t *stmt, sqli_descriptor_t **out);
+
+/** Prepare a statement requesting all server-generated key columns.
+ * Same ownership and synchronization rules as sqli_prepare. The server decides
+ * which columns qualify. Unsupported statements return a server error.
+ */
+sqli_status sqli_prepare_generated_keys(sqli_conn_t *conn, const char *sql,
+                                        int *param_count, sqli_stmt_t **stmt);
+/** Borrow the buffered generated-key result after successful execution.
+ * NULL means no key descriptor was returned. Use normal result getters/fetch;
+ * do not destroy this borrowed result. It expires on re-execute/close/destroy.
+ * Synchronize with statement/connection use. Iteration performs no fetch I/O.
+ */
+sqli_result_t *sqli_stmt_generated_keys(sqli_stmt_t *stmt);
+
 /** @brief Acquire another reference to an immutable snapshot.
  * Caller must already hold a live reference; each success requires one release. */
 sqli_status sqli_descriptor_retain(sqli_descriptor_t *descriptor);
@@ -777,6 +798,50 @@ sqli_status sqli_descriptor_field_get_type_name(const sqli_descriptor_field_t *f
  * @see sqli_descriptor_get_field for availability and failure contracts. */
 sqli_status sqli_descriptor_field_get_type(const sqli_descriptor_field_t *field,
                                            sqli_column_type *out);
+/** @} */
+
+/** @name Buffered INSERT cursors
+ * @{
+ */
+/** Owned insert cursor with a bounded client-side row buffer. */
+typedef struct sqli_insert_cursor sqli_insert_cursor_t;
+/** Result of one explicit flush; it does not imply a transaction commit. */
+typedef struct {
+    size_t submitted; /**< Rows submitted by this flush. */
+    int64_t rows_inserted; /**< Server-confirmed count, valid only when rows_known. */
+    bool rows_known; /**< False when no terminal server count was received. */
+} sqli_insert_flush_result;
+/** Prepare and open an INSERT cursor; failure preserves *out.
+ * Initial support: positional INTEGER, SMALLINT and CHAR parameters, including
+ * NULL and client-locale string conversion. Other types return SQLI_UNSUPPORTED.
+ * buffer_bytes is a hard bound (at most 16 MiB) and must fit at least one row.
+ * The caller owns the cursor and must destroy it before releasing its connection.
+ * Synchronize all cursor, statement and connection operations. No implicit commit.
+ */
+sqli_status sqli_insert_cursor_open(sqli_conn_t *conn, const char *sql,
+                                    size_t buffer_bytes, sqli_insert_cursor_t **out);
+/** Borrow the statement solely to bind values with sqli_bind_*.
+ * Do not execute, close or destroy it. Its lifetime belongs to the insert cursor.
+ * Returns NULL when the cursor has failed or its transaction boundary changed.
+ */
+sqli_stmt_t *sqli_insert_cursor_statement(sqli_insert_cursor_t *cursor);
+/** Copy current bindings into the bounded row buffer without network I/O.
+ * SQLI_LIMIT_EXCEEDED means flush explicitly before retrying this PUT.
+ * Failed PUT leaves the queued row count unchanged. No automatic flush occurs.
+ */
+sqli_status sqli_insert_cursor_put(sqli_insert_cursor_t *cursor);
+/** Send queued rows and receive the complete server response.
+ * No automatic retry: an attempted send consumes the queued batch even on error.
+ * A server error can follow partial insertion; inspect out and the connection
+ * diagnostic. Failure disables further PUT/FLUSH on this cursor. An uncertain
+ * response discards the connection. No commit or rollback is implied.
+ * Invalid arguments/state preserve *out; attempted flush always fills it.
+ */
+sqli_status sqli_insert_cursor_flush(sqli_insert_cursor_t *cursor, sqli_insert_flush_result *out);
+/** Destroy the cursor and its statement; NULL is allowed.
+ * Unflushed rows are discarded, never implicitly sent. Synchronize with all uses.
+ */
+void sqli_insert_cursor_destroy(sqli_insert_cursor_t *cursor);
 /** @} */
 
 /** @name Callable statements (stored procedures/functions)

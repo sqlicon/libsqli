@@ -90,6 +90,7 @@ add_library(sqli STATIC
     ${SQLI_SRC_DIR}/sqli_scalar.c
     ${SQLI_SRC_DIR}/sqli_status.c
     ${SQLI_SRC_DIR}/sqli_prepare.c
+    ${SQLI_SRC_DIR}/sqli_insert.c
     ${SQLI_SRC_DIR}/sqli_types.c
     ${SQLI_SRC_DIR}/sqli_descriptor.c
     ${SQLI_SRC_DIR}/sqli_decimal.c
@@ -214,6 +215,23 @@ if (SQLI_BUILD_TESTS)
     add_test(NAME sqli_clock_failure COMMAND sqli_clock_failure_test)
 
     add_test(NAME sqli_unit COMMAND sqli_test)
+
+    if (SQLI_ENABLE_LIVE_TESTS)
+        add_executable(sqli_review_live_test ${SQLI_TEST_DIR}/test_review_live.c ${UNITY_SRC})
+        target_include_directories(sqli_review_live_test PRIVATE ${unity_SOURCE_DIR}/src)
+        target_link_libraries(sqli_review_live_test PRIVATE sqli)
+        add_test(NAME sqli_review_live COMMAND sqli_review_live_test)
+        set_tests_properties(sqli_review_live PROPERTIES TIMEOUT 60)
+    endif()
+
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(sqli_review_test ${SQLI_TEST_DIR}/test_review_posix.c ${UNITY_SRC})
+        target_include_directories(sqli_review_test PRIVATE ${SQLI_SRC_DIR} ${unity_SOURCE_DIR}/src)
+        target_link_libraries(sqli_review_test PRIVATE sqli)
+        target_link_options(sqli_review_test PRIVATE -Wl,--wrap=poll)
+        add_test(NAME sqli_review COMMAND sqli_review_test)
+        set_tests_properties(sqli_review PROPERTIES TIMEOUT 20)
+    endif()
 
     if (NOT WIN32)
         add_executable(sqli_sblob_progress_test ${SQLI_TEST_DIR}/test_sblob_progress_posix.c ${UNITY_SRC})

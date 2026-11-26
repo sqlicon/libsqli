@@ -113,6 +113,12 @@ extern const char *env_secondary_list[ENV_SECONDARY_COUNT];
 #define SQLI_SQ_RESPONSE          130
 #define SQLI_SQ_ACCEPT            127
 #define SQLI_SQ_PROTOCOLS         126
+#define SQLI_SQ_PUTERROR          18
+#define SQLI_SQ_CIDESCRIBE         124
+#define SQLI_SQ_IDESCRIBE          125
+#define SQLI_SQ_SGKPREPARE         134
+#define SQLI_SQ_SGKDESCRIBE        135
+#define SQLI_SQ_SGKTUPLE           136
 #define SQLI_SQ_VPUT              133
 #define SQLI_SQ_SQLISETSVPT       137
 #define SQLI_SQ_SQLIRELSVPT       138
@@ -145,6 +151,11 @@ typedef struct {
     int32_t cap_1;
     int32_t cap_2;
     int32_t cap_3;
+    bool narrow_descriptor_names;
+    bool narrow_descriptor_offsets;
+    bool narrow_tuple;
+    bool narrow_fetch;
+    bool named_parameters;
     int has_pam;
     int has_bigint;
     int has_savepoints;
@@ -401,6 +412,8 @@ struct sqli_result {
     sqli_conn_t *owner_conn; /* connection context for locale-aware decoding */
     /* --- Metadata --- */
     sqli_descriptor_t *descriptor; /* retained immutable server metadata */
+    sqli_descriptor_t *input_descriptor;
+    sqli_result_t *generated_keys;
     sqli_column_info *columns;
     int column_count;
     int64_t rows_affected;
@@ -441,6 +454,9 @@ struct sqli_result {
     int eof;                /* true after DONE received */
     int error_code;         /* non-zero if last row had error */
     bool last_was_null;     /* set by typed getters */
+    bool require_eot;       /* consume a complete response group, including EOT */
+    bool saw_eot;
+    bool saw_insert_error;
     bool saw_done;          /* set when SQ_DONE was observed */
     bool saw_error;         /* set when SQ_ERR was observed */
     size_t *cur_col_data_start; /* per-column data start for current row */
@@ -465,6 +481,7 @@ struct sqli_result {
 
 sqli_status sqli_send_eot(int fd);
 sqli_status sqli_send_prepare(sqli_conn_t *conn, const char *sql);
+sqli_status sqli_send_prepare_keys(sqli_conn_t *conn, const char *sql, bool keys);
 sqli_status sqli_send_execute(int fd, int stmt_id);
 sqli_status sqli_send_open(int fd, int stmt_id, sqli_cursor_type cursor_type,
                            sqli_cursor_holdability holdability);
@@ -483,6 +500,10 @@ int sqli_decode_decimal(const uint8_t *buf, size_t buf_size,
 static inline void sqli_result_cleanup(sqli_result_t *r)
 {
     if (r == NULL) return;
+    sqli_result_destroy(r->generated_keys);
+    r->generated_keys = NULL;
+    sqli_descriptor_release(r->input_descriptor);
+    r->input_descriptor = NULL;
     sqli_descriptor_release(r->descriptor);
     r->descriptor = NULL;
     free(r->columns);
@@ -595,6 +616,7 @@ struct sqli_stmt {
     int param_cap;
     uint8_t *param_server_types; /* server-described types per parameter */
     int param_server_type_count; /* number of entries in param_server_types */
+    bool insert_cursor;       /* exclusively managed by the insert-cursor API */
     bool executed;            /* true after sqli_execute() */
     bool cursor_open;         /* true while server-side cursor is open */
 

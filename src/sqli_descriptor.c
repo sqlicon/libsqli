@@ -87,6 +87,8 @@ void sqli_descriptor_release(sqli_descriptor_t *descriptor)
         return;
     for (size_t i = 0; i < descriptor->info.field_count; i++) {
         /* The builder owns these allocations; public views only borrow them. */
+        if (descriptor->info.input_parameters)
+            free((void *)descriptor->fields[i].name.data);
         free((void *)descriptor->fields[i].type_owner.data);
         free((void *)descriptor->fields[i].type_name.data);
     }

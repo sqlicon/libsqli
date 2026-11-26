@@ -1907,6 +1907,8 @@ static void *routine_server(void *arg)
         } else if (command == SQLI_SQ_EXECUTE) {
             ctx->executes++;
             p = build_done_response(resp, 1);
+            resp[p++] = 0;
+            resp[p++] = SQLI_SQ_EOT;
         } else {
             ctx->bad_request = true;
             return NULL;

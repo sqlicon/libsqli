@@ -51,6 +51,11 @@ sqli_status sqli_send_eot(int fd)
 
 sqli_status sqli_send_prepare(sqli_conn_t *conn, const char *sql)
 {
+    return sqli_send_prepare_keys(conn, sql, false);
+}
+
+sqli_status sqli_send_prepare_keys(sqli_conn_t *conn, const char *sql, bool keys)
+{
     if (conn == NULL || sql == NULL)
         return SQLI_INVALID_STATE;
 
@@ -114,6 +119,13 @@ sqli_status sqli_send_prepare(sqli_conn_t *conn, const char *sql)
         sqli_tcp_send(fd, &pad, 1);
     }
     free(sql_db);
+
+    if (keys) {
+        /* Mode 1 requests all server-generated columns. */
+        const uint8_t request[] = {0, SQLI_SQ_SGKPREPARE, 0, 1};
+        if (sqli_tcp_send(fd, request, sizeof(request)) != (ssize_t)sizeof(request))
+            return SQLI_IO_ERROR;
+    }
 
     /* SQ_NDESCRIBE (22) + SQ_WANTDONE (49) + SQ_EOT (12) */
     uint8_t tail[6] = {
@@ -394,6 +406,10 @@ static uint32_t sqli_choose_fetch_bufsize(const sqli_result_t *result)
  * ---------------------------------------------------------------- */
 sqli_status sqli_send_fetch(int fd, int stmt_id, sqli_result_t *result)
 {
+    if (result != NULL && result->owner_conn != NULL &&
+        result->owner_conn->caps.narrow_fetch && result_has_variable_columns(result))
+        return SQLI_UNSUPPORTED;
+
     uint8_t id_msg[4] = {
         0, SQLI_SQ_ID,
         (uint8_t)((stmt_id >> 8) & 0xFF),
@@ -434,6 +450,15 @@ sqli_status sqli_send_fetch(int fd, int stmt_id, sqli_result_t *result)
     uint32_t fetch_bufsize = sqli_choose_fetch_bufsize(result);
     if (result != NULL)
         result->adaptive_fetch_buf_size = fetch_bufsize;
+    if (result != NULL && result->owner_conn != NULL && result->owner_conn->caps.narrow_fetch) {
+        if (fetch_bufsize > INT16_MAX)
+            fetch_bufsize = INT16_MAX;
+        result->adaptive_fetch_buf_size = fetch_bufsize;
+        const uint8_t request[] = {0, SQLI_SQ_NFETCH,
+            (uint8_t)(fetch_bufsize >> 8), (uint8_t)fetch_bufsize, 0, SQLI_SQ_EOT};
+        return sqli_tcp_send(fd, request, sizeof(request)) == (ssize_t)sizeof(request)
+            ? SQLI_OK : SQLI_IO_ERROR;
+    }
     uint8_t fetch_msg[8] = {
         0, SQLI_SQ_NFETCH,
         (uint8_t)((fetch_bufsize >> 24) & 0xFF),
@@ -455,6 +480,9 @@ sqli_status sqli_send_fetch(int fd, int stmt_id, sqli_result_t *result)
 sqli_status sqli_send_scroll_fetch(int fd, int stmt_id, sqli_result_t *result,
                                    uint16_t scroll_type, int32_t index)
 {
+    if (result != NULL && result->owner_conn != NULL && result->owner_conn->caps.narrow_fetch)
+        return SQLI_UNSUPPORTED;
+
     uint8_t id_msg[4] = {
         0, SQLI_SQ_ID,
         (uint8_t)((stmt_id >> 8) & 0xFF),
