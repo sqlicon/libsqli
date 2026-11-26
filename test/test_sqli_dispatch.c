@@ -1913,6 +1913,10 @@ static void *routine_server(void *arg)
             ctx->bad_request = true;
             return NULL;
         }
+        if (command == SQLI_SQ_CLOSE || command == SQLI_SQ_RELEASE) {
+            resp[p++] = 0;
+            resp[p++] = SQLI_SQ_EOT;
+        }
         /* This fixture uses the short DONE format. */
         if (send(ctx->fd, resp, p, 0) != (ssize_t)p)
             return NULL;

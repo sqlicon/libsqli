@@ -31,7 +31,8 @@ static void sqli_prepare_drain_pending_tail(sqli_conn_t *conn)
             pfd.fd = conn->socket_fd;
             pfd.events = POLLIN;
             pfd.revents = 0;
-            int prc = poll(&pfd, 1, 20);
+            /* Only inspect already available optional response groups. */
+            int prc = poll(&pfd, 1, 0);
             if (prc <= 0 || !(pfd.revents & POLLIN))
                 break;
         }
@@ -304,7 +305,7 @@ static sqli_status prepare_statement(sqli_conn_t *conn, const char *sql,
     /* Receive and parse response via dispatch loop */
     sqli_result_t prep_result;
     memset(&prep_result, 0, sizeof(prep_result));
-    prep_result.require_eot = keys;
+    prep_result.require_eot = true;
 
     sqli_status rc = sqli_receive_dispatch(conn->socket_fd, &prep_result, conn);
     if (rc != SQLI_OK) {
@@ -314,6 +315,9 @@ static sqli_status prepare_statement(sqli_conn_t *conn, const char *sql,
             set_error(conn, "PREPARE: error receiving response");
         return rc;
     }
+
+    /* The PREPARE group is complete; later cursor fetches use their own boundary. */
+    prep_result.require_eot = false;
 
     /* stmt_id is in the DESCRIBE frame */
     int32_t stmt_id = prep_result.stmt_id;

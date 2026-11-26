@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 enum { sql_capacity = 16384, wide_columns = 200, column_width = 128 };
 static sqli_conn_t *connection;
@@ -183,9 +184,37 @@ static void test_insert_cursor_bounds_nulls_and_discard(void)
     TEST_ASSERT_EQUAL_INT64(32767, value);
 }
 
+static void test_repeated_statement_lifecycle(void)
+{
+    enum { iterations = 100 };
+    execute_sql("CREATE TEMP TABLE sqli_review_lifecycle (value INTEGER)");
+    struct timespec start, end;
+    TEST_ASSERT_EQUAL_INT(0, clock_gettime(CLOCK_MONOTONIC, &start));
+    for (int i = 0; i < iterations; ++i) {
+        TEST_ASSERT_EQUAL(SQLI_OK, sqli_prepare(connection,
+            "INSERT INTO sqli_review_lifecycle VALUES (1)", NULL, &statement));
+        TEST_ASSERT_EQUAL(SQLI_OK, sqli_execute(statement));
+        sqli_stmt_destroy(statement); statement = NULL;
+    }
+    TEST_ASSERT_EQUAL_INT(0, clock_gettime(CLOCK_MONOTONIC, &end));
+    double elapsed_ms = (double)(end.tv_sec - start.tv_sec) * 1000.0 +
+        (double)(end.tv_nsec - start.tv_nsec) / 1000000.0;
+    printf("prepare/execute/destroy: %.3f ms average over %d iterations\n",
+        elapsed_ms / iterations, iterations);
+    TEST_ASSERT_EQUAL(SQLI_OK, sqli_query(connection,
+        "SELECT COUNT(*) FROM sqli_review_lifecycle", &result));
+    TEST_ASSERT_EQUAL(SQLI_OK, sqli_result_fetch(result));
+    int64_t rows = 0;
+    bool is_null = true;
+    TEST_ASSERT_EQUAL(SQLI_OK, sqli_result_get_int64(result, 0, &rows, &is_null));
+    TEST_ASSERT_FALSE(is_null);
+    TEST_ASSERT_EQUAL_INT64(iterations, rows);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_repeated_statement_lifecycle);
     RUN_TEST(test_generated_keys_and_input_metadata);
     RUN_TEST(test_wide_rows_across_fetches);
     RUN_TEST(test_insert_cursor_partial_failure);

@@ -3,6 +3,7 @@
 #include "sqli_internal.h"
 #include "sqli_descriptor_internal.h"
 #include "sqli_tcp.h"
+#include "sqli_protocol_internal.h"
 
 #include <poll.h>
 #include <pthread.h>
@@ -182,6 +183,84 @@ static void test_execute_consumes_fragmented_eot(void)
     TEST_ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
     sqli_result_cleanup(&stmt.result);
 }
+/* Respond only after each request, so no future reply can be drained early. */
+struct lifecycle_server {
+    bool fragmented;
+    int status;
+};
+static void *serve_statement_lifecycle(void *argument)
+{
+    struct lifecycle_server *server = argument;
+    const uint8_t describe[] = {0, SQLI_SQ_DESCRIBE, 0, 4, 0, 1,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    const uint8_t completion[] = {0, SQLI_SQ_DONE, 0, 0,
+        0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+    const uint8_t eot[] = {0, SQLI_SQ_EOT};
+    server->status = -1;
+    for (int request = 0; request < 8; ++request) {
+        uint8_t previous = 255, byte;
+        do {
+            if (read(peer, &byte, 1) != 1) return NULL;
+            if (previous == 0 && byte == SQLI_SQ_EOT) break;
+            previous = byte;
+        } while (true);
+        uint8_t response[sizeof(describe) + sizeof(completion) + sizeof(eot)];
+        size_t size = 0;
+        if (request % 4 == 0) {
+            memcpy(response, describe, sizeof(describe));
+            size += sizeof(describe);
+        }
+        if (request % 4 < 2) {
+            memcpy(response + size, completion, sizeof(completion));
+            size += sizeof(completion);
+        }
+        if (!server->fragmented) {
+            memcpy(response + size, eot, sizeof(eot));
+            size += sizeof(eot);
+        }
+        if (size != 0 && write(peer, response, size) != (ssize_t)size) return NULL;
+        if (server->fragmented) {
+            int status = -1;
+            send_fragmented_eot(&status);
+            if (status != 0) return NULL;
+        }
+    }
+    server->status = 0;
+    return NULL;
+}
+static void check_statement_lifecycle(bool fragmented)
+{
+    struct lifecycle_server server = {.fragmented = fragmented, .status = -1};
+    pthread_t sender;
+    TEST_ASSERT_EQUAL_INT(0, pthread_create(&sender, NULL, serve_statement_lifecycle, &server));
+    sqli_status status = SQLI_OK;
+    count_polls = !fragmented;
+    for (int iteration = 0; iteration < 2 && status == SQLI_OK; ++iteration) {
+        sqli_stmt_t *stmt = NULL;
+        status = sqli_prepare(connection, "UPDATE t SET v = 1", NULL, &stmt);
+        if (status == SQLI_OK) status = sqli_execute(stmt);
+        sqli_stmt_destroy(stmt);
+    }
+    count_polls = false;
+    /* Unblock the peer if a client operation failed before sending all requests. */
+    TEST_ASSERT_EQUAL_INT(0, shutdown(connection->socket_fd, SHUT_WR));
+    TEST_ASSERT_EQUAL_INT(0, pthread_join(sender, NULL));
+    TEST_ASSERT_EQUAL(SQLI_OK, status);
+    TEST_ASSERT_EQUAL_INT(0, server.status);
+    TEST_ASSERT_EQUAL_INT(0, blocking_polls);
+    TEST_ASSERT_FALSE(sqli_protocol_has_buffered_data(connection, connection->socket_fd));
+    uint8_t byte;
+    TEST_ASSERT_EQUAL_INT(-1, recv(connection->socket_fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT));
+    TEST_ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
+}
+static void test_statement_lifecycle_has_no_optional_waits(void)
+{
+    check_statement_lifecycle(false);
+}
+static void test_statement_lifecycle_consumes_fragmented_eot(void)
+{
+    check_statement_lifecycle(true);
+}
 static void test_input_metadata_truncation(void)
 {
     word(SQLI_SQ_IDESCRIBE); word(1); word(SQLI_TYPE_INT); dword(0); word(0);
@@ -227,6 +306,8 @@ static void test_puterror_preserves_partial_count(void)
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_statement_lifecycle_has_no_optional_waits);
+    RUN_TEST(test_statement_lifecycle_consumes_fragmented_eot);
     RUN_TEST(test_done_does_not_wait_for_optional_tail);
     RUN_TEST(test_tail_error_is_not_success);
     RUN_TEST(test_legacy_tuple_length);

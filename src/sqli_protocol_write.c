@@ -17,7 +17,8 @@ static void sqli_drain_stmt_control_tail(sqli_conn_t *conn)
             pfd.fd = conn->socket_fd;
             pfd.events = POLLIN;
             pfd.revents = 0;
-            int prc = poll(&pfd, 1, 20);
+            /* The mandatory control response has already reached EOT. */
+            int prc = poll(&pfd, 1, 0);
             if (prc <= 0 || !(pfd.revents & POLLIN))
                 break;
         }
@@ -564,6 +565,7 @@ static sqli_status sqli_send_stmt_control(sqli_conn_t *conn, int stmt_id, uint8_
     sqli_result_t ctrl;
     memset(&ctrl, 0, sizeof(ctrl));
     ctrl.owner_conn = conn;
+    ctrl.require_eot = true;
     sqli_status rc = sqli_receive_dispatch(conn->socket_fd, &ctrl, conn);
     sqli_result_cleanup(&ctrl);
     if (rc == SQLI_OK)
