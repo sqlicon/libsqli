@@ -257,7 +257,7 @@ sqli_status sqli_pool_acquire_timeout(sqli_pool_t *pool, sqli_conn_t **conn,
                 slot->conn->state == SQLI_CONN_READY &&
                 slot->conn->socket_fd >= 0) {
                 if (is_socket_alive(slot->conn->socket_fd)) {
-                    atomic_fetch_and(&slot->conn->lifecycle, ~SQLI_CONN_RELEASED);
+                    atomic_fetch_and(&slot->conn->lifecycle, ~(unsigned)SQLI_CONN_RELEASED);
                     *conn = slot->conn;
                     pthread_mutex_unlock(&pool->mu);
                     return SQLI_OK;
@@ -334,7 +334,7 @@ sqli_status sqli_pool_release(sqli_pool_t *pool, sqli_conn_t *conn)
             if (expected & SQLI_CONN_DISCARDED) {
                 sqli_status cleanup_status = sqli_conn_discard(conn);
                 if (cleanup_status != SQLI_OK) {
-                    atomic_fetch_and(&conn->lifecycle, ~SQLI_CONN_RELEASED);
+                    atomic_fetch_and(&conn->lifecycle, ~(unsigned)SQLI_CONN_RELEASED);
                     pthread_mutex_unlock(&pool->mu);
                     return cleanup_status; /* Caller retains the lease for retry. */
                 }

@@ -331,6 +331,30 @@ static void test_concurrent_reference_ownership(void)
     TEST_ASSERT_EQUAL_UINT(1, atomic_load(&held->references));
 }
 
+static void test_encoded_length_is_raw_and_atomic(void)
+{
+    const sqli_descriptor_info_t info = {.field_count = 1};
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_descriptor_create(&info, &held));
+    sqli_descriptor_field_t *raw = &held->fields[0];
+    const sqli_descriptor_field_t *field = NULL;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_descriptor_get_field(held, 0, &field));
+
+    uint32_t len = 7;
+    raw->type_raw = SQLI_TYPE_CHAR;
+    raw->encoded_length = 2; /* CHAR(2) */
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_descriptor_field_get_encoded_length(field, &len));
+    TEST_ASSERT_EQUAL_UINT32(2, len);
+    raw->type_raw = SQLI_TYPE_VARCHAR;
+    raw->encoded_length = (5u << 8) | 40u; /* VARCHAR(40, 5) */
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_descriptor_field_get_encoded_length(field, &len));
+    TEST_ASSERT_EQUAL_UINT32(0x0528, len);
+
+    /* Failure leaves the output untouched */
+    TEST_ASSERT_EQUAL_INT(SQLI_INVALID_ARGUMENT, sqli_descriptor_field_get_encoded_length(NULL, &len));
+    TEST_ASSERT_EQUAL_UINT32(0x0528, len);
+    TEST_ASSERT_EQUAL_INT(SQLI_INVALID_ARGUMENT, sqli_descriptor_field_get_encoded_length(field, NULL));
+}
+
 static void test_semantic_properties_and_failure_atomicity(void)
 {
     const sqli_descriptor_info_t info = {.field_count = 1};
@@ -433,6 +457,7 @@ static void test_temporal_properties_and_name_availability(void)
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_encoded_length_is_raw_and_atomic);
     RUN_TEST(test_semantic_properties_and_failure_atomicity);
     RUN_TEST(test_temporal_properties_and_name_availability);
     RUN_TEST(test_extended_fields_and_lifetime);

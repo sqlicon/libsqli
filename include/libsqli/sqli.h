@@ -798,6 +798,20 @@ sqli_status sqli_descriptor_field_get_type_name(const sqli_descriptor_field_t *f
  * @see sqli_descriptor_get_field for availability and failure contracts. */
 sqli_status sqli_descriptor_field_get_type(const sqli_descriptor_field_t *field,
                                            sqli_column_type *out);
+
+/**
+ * @brief Raw encoded length of a descriptor field as sent by the server.
+ *
+ * The meaning depends on the column type, as in Informix sqlda/syscolumns:
+ * byte width for CHAR, (min << 8) | max for VARCHAR/NVARCHAR, (precision << 8)
+ * | scale for DECIMAL/MONEY, and the qualifier for DATETIME/INTERVAL.
+ * Intended for servers and proxies that re-describe columns to other clients.
+ * @param[in] field Descriptor field view.
+ * @param[out] out Receives the encoded length; unchanged on failure.
+ * @return SQLI_OK, or SQLI_INVALID_ARGUMENT for NULL arguments.
+ */
+sqli_status sqli_descriptor_field_get_encoded_length(const sqli_descriptor_field_t *field,
+                                                     uint32_t *out);
 /** @} */
 
 /** @name Buffered INSERT cursors

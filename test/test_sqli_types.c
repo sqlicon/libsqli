@@ -409,7 +409,7 @@ void test_column_name_out_of_range(void)
     memset(&result, 0, sizeof(result));
     result.column_count = 2;
 
-    TEST_ASSERT_NULL(sqli_result_column_name(&result, -1));
+    TEST_ASSERT_NULL(sqli_result_column_name(&result, (size_t)-1));
     TEST_ASSERT_NULL(sqli_result_column_name(&result, 2));
     TEST_ASSERT_NULL(sqli_result_column_name(NULL, 0));
 }
@@ -420,7 +420,7 @@ void test_column_type_out_of_range(void)
     memset(&result, 0, sizeof(result));
     result.column_count = 2;
 
-    TEST_ASSERT_EQUAL_INT(-1, sqli_result_column_type(&result, -1));
+    TEST_ASSERT_EQUAL_INT(-1, sqli_result_column_type(&result, (size_t)-1));
     TEST_ASSERT_EQUAL_INT(-1, sqli_result_column_type(&result, 2));
     TEST_ASSERT_EQUAL_INT(-1, sqli_result_column_type(NULL, 0));
 }

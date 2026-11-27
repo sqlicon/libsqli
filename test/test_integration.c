@@ -188,7 +188,8 @@ static size_t build_describe_response(uint8_t *buf, int nfields, int stmt_type)
 /* ----------------------------------------------------------------
  * Build TUPLE response (nfields INT values, each = row_val + col_index)
  *
- * receive_tuple() reads: warnings(2) + tuple_size(4 bytes, always) + data
+ * receive_tuple() reads: warnings(2) + tuple_size(4 bytes; wide tuples are
+ * negotiated in mock_handle_protocols) + data
  * ---------------------------------------------------------------- */
 
 static size_t build_tuple_response(uint8_t *buf, int row_val, int nfields)
@@ -411,10 +412,13 @@ static void mock_handle_protocols(int fd)
 {
     uint8_t req[16];
     mock_read(fd, req, 16);  /* drain client's 16-byte SQ_PROTOCOLS+EOT */
+    /* Grant exactly what the mock frames use: 4-byte tuple sizes and DESCRIBE
+     * offsets (byte 3, 0x04) and 4-byte DESCRIBE field indexes (byte 6, 0x20).
+     * With no bits the client correctly expects narrow 2-byte framing. */
     uint8_t resp[16] = {
         0, 126,              /* opcode */
         0, 9,                /* length = 9 capability bytes */
-        0, 0, 0, 0, 0, 0, 0, 0, 0,  /* 9 zero bytes (no special caps) */
+        0, 0, 0, 0x04, 0, 0, 0x20, 0, 0,
         0,                   /* padding (9 is odd) */
         0, 12                /* chained SQ_EOT */
     };
@@ -621,62 +625,25 @@ done:
  *   read command bytes → send DESCRIBE + TUPLES + DONE + EOT
  * ---------------------------------------------------------------- */
 
-/* Drain bytes from fd until we see SQ_EOT (0x00 0x0C) in the stream.
- * Handles the case where EOT spans two recv calls.
- * Returns total bytes drained (including the EOT). Uses a 5s receive timeout. */
-static ssize_t mock_drain_until_eot(int fd)
+/* Read a bounded mock request through EOT without consuming the next group.
+ * These fixtures use small fixed-value payloads without embedded EOT bytes.
+ * Read boundaries are independent of the client's send boundaries.
+ */
+static ssize_t mock_read_query_group(int fd, uint8_t *request, size_t capacity)
 {
-    uint8_t buf[1024];
-    ssize_t total = 0;
-    uint8_t prev_byte = 0; /* last byte of previous chunk, for wrap-around */
-    int have_prev = 0;
-
-    for (;;) {
-        struct timeval tv = {5, 0};
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        ssize_t n = recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0)
-            return total; /* timeout or EOF */
-
-        /* Check wrap-around: prev chunk's last byte + this chunk's first byte */
-        if (have_prev && prev_byte == 0x00 && buf[0] == 0x0C) {
-            total++; /* count the EOT byte */
-            return total;
-        }
-
-        total += n;
-        prev_byte = buf[(size_t)n - 1];
-        have_prev = 1;
-
-        /* Check if SQ_EOT (0x00 0x0C) is within this chunk */
-        for (ssize_t i = 1; i < n; i++) {
-            if (buf[(size_t)i - 1] == 0x00 && buf[(size_t)i] == 0x0C)
-                return total;
-        }
+    for (size_t used = 0; used < capacity; ++used) {
+        ssize_t received;
+        do {
+            received = recv(fd, request + used, 1, 0);
+        } while (received < 0 && errno == EINTR);
+        if (received != 1) return -1;
+        if (used == 1 && request[0] == 0 &&
+            (request[1] == SQLI_SQ_EXIT || request[1] == SQLI_SQ_DBCLOSE))
+            return 2;
+        if (used > 0 && request[used - 1] == 0 && request[used] == SQLI_SQ_EOT)
+            return (ssize_t)(used + 1);
     }
-}
-
-/* Find the command opcode in a peeked SQ_ID frame.
- * Instead of precise tag walking (which can misalign), scan for known
- * command opcodes at any 0x00-prefixed tag position before SQ_EOT. */
-static int mock_find_command_opcode(const uint8_t *buf, size_t len)
-{
-    /* Known command opcodes we care about.
-     * Do not treat helper tags like WANTDONE/RET_TYPE as the primary command. */
-    int found = 0;
-
-    for (size_t i = 0; i + 1 < len; i++) {
-        if (buf[i] != 0) continue; /* must be 0x00-prefixed tag */
-        uint8_t tag = buf[i + 1];
-        if (tag == 12) break; /* SQ_EOT — stop scanning */
-        /* Check if this is a command opcode we recognize */
-        if (tag == 3 || tag == 5 || tag == 6 || tag == 7 || tag == 9 ||
-            tag == 10 || tag == 11 || tag == 23 || tag == 24 ||
-            tag == 43) {
-            found = tag; /* keep updating — last one wins */
-        }
-    }
-    return found;
+    return -1;
 }
 
 static void *mock_server_query_test(void *arg)
@@ -700,92 +667,17 @@ static void *mock_server_query_test(void *arg)
     mock_handle_info(conn_fd);
     mock_handle_dbopen(conn_fd, 0);
 
-    /* Handle each client command individually.
-     * Commands with SQ_EOT: PREPARE, OPEN, FETCH, EXECUTE
-     * Commands without SQ_EOT: CLOSE (2 bytes), RELEASE (2 bytes)
-     *
-     * The client sends CLOSE+RELEASE sequentially before reading responses. */
     int tuples_sent = 0;
-
     for (;;) {
-        /* Peek to identify the command. Read enough bytes to find SQ_EOT
-         * or detect a 2-byte CLOSE/RELEASE frame. */
-        uint8_t peek_buf[1024];
-        ssize_t peek_len = 0;
-
-        /* Wait for enough bytes to identify the command.
-         * Need at least 6 bytes for SQ_ID frames to see the inner tag.
-         * CLOSE/RELEASE are only 2 bytes each — don't wait for more. */
-        peek_len = 0;
-        for (int wait_try = 0; wait_try < 20; wait_try++) {
-            struct timeval tv = {10, 0};
-            setsockopt(conn_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            peek_len = recv(conn_fd, peek_buf, sizeof(peek_buf), MSG_PEEK);
-            if (peek_len <= 0)
-                break; /* timeout — client done */
-            if (peek_len >= 6)
-                break; /* enough to identify any command */
-            /* 2-5 bytes: check if it's a complete 2-byte command (CLOSE/RELEASE/EXIT)
-             * or an SQ_ID frame that needs more data. */
-            if (peek_len >= 2 && peek_buf[0] == 0) {
-                uint8_t t = peek_buf[1];
-                if (t == 10 || t == 11 || t == 56 || t == 37) {
-                    break; /* complete 2-byte command, don't wait */
-                }
-                if (t == 4) {
-                    /* SQ_ID — need inner tag, wait for more data */
-                    usleep(50000); /* 50ms */
-                    continue;
-                }
-            }
-            break; /* enough for other commands */
+        uint8_t request[1024];
+        ssize_t count = mock_read_query_group(conn_fd, request, sizeof(request));
+        if (count < 2 || request[0] != 0) break;
+        int cmd = request[1];
+        if (cmd == SQLI_SQ_ID) {
+            if (count < 6 || request[4] != 0) break;
+            cmd = request[5];
         }
-        if (peek_len <= 0)
-            break;
-
-        int cmd = 0;
-        bool has_eot_frame = false;
-
-        if (peek_len >= 2 && peek_buf[0] == 0) {
-            uint8_t tag = peek_buf[1];
-
-            if (tag == 2) {
-                /* SQ_PREPARE — find EOT in the stream */
-                cmd = 2;
-                has_eot_frame = true;
-            } else if (tag == 4 && peek_len >= 6) {
-                /* SQ_ID frame — scan tags to find command opcode */
-                cmd = mock_find_command_opcode(peek_buf, peek_len);
-                has_eot_frame = true;
-            } else if (tag == 10 || tag == 11) {
-                /* SQ_CLOSE or SQ_RELEASE — just 2 bytes, no EOT */
-                cmd = tag;
-                has_eot_frame = false;
-            } else if (tag == 12) {
-                /* Standalone EOT — ignore */
-                cmd = 12;
-                has_eot_frame = true;
-            } else if (tag == 36 || tag == 37) {
-                /* DBOPEN/DBCLOSE — drain and ignore */
-                cmd = tag;
-                has_eot_frame = false;
-            }
-        }
-
-        if (cmd == 0) {
-            /* Can't identify — exit */
-            break;
-        }
-
-        /* Drain the command from socket */
-        if (has_eot_frame) {
-            /* Drain until SQ_EOT seen */
-            mock_drain_until_eot(conn_fd);
-        } else {
-            /* CLOSE/RELEASE/DBCLOSE: exactly 2 bytes */
-            uint8_t tmp[2];
-            recv(conn_fd, tmp, 2, 0);
-        }
+        if (cmd == SQLI_SQ_EXIT || cmd == SQLI_SQ_DBCLOSE) break;
 
         uint8_t resp[1024];
         size_t rp = 0;
@@ -821,29 +713,13 @@ static void *mock_server_query_test(void *arg)
             resp[rp++] = 0; resp[rp++] = 12;
         }
 
-        if (rp > 0)
-            send(conn_fd, resp, rp, MSG_NOSIGNAL);
-
-        /* After CLOSE (10) or RELEASE (11), wait for the other */
-        if (cmd == 10 || cmd == 11) {
-            /* Brief pause then check for another 2-byte command */
-            usleep(10000); /* 10ms — give client time to send next command */
-
-            /* Peek for another CLOSE/RELEASE */
-            struct timeval tv2 = {1, 0};
-            setsockopt(conn_fd, SOL_SOCKET, SO_RCVTIMEO, &tv2, sizeof(tv2));
-            uint8_t next[2];
-            ssize_t nn = recv(conn_fd, next, 2, MSG_PEEK);
-            if (nn == 2 && next[0] == 0 && (next[1] == 10 || next[1] == 11)) {
-                /* Another CLOSE/RELEASE — drain and respond */
-                uint8_t tmp2[2];
-                recv(conn_fd, tmp2, 2, 0);
-                uint8_t resp2[4] = {0, next[1], 0, 12};
-                send(conn_fd, resp2, 4, MSG_NOSIGNAL);
-                break; /* Both close/release done */
-            }
-            break;
+        if (cmd != SQLI_SQ_CLOSE && cmd != SQLI_SQ_RELEASE && cmd != SQLI_SQ_EOT) {
+            resp[rp++] = 0;
+            resp[rp++] = SQLI_SQ_EOT;
         }
+        if (rp > 0 && send(conn_fd, resp, rp, MSG_NOSIGNAL) != (ssize_t)rp)
+            break;
+        if (cmd == SQLI_SQ_RELEASE) break;
 
     }
 

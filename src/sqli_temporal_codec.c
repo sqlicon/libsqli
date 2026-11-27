@@ -138,7 +138,7 @@ static sqli_status decode_range(uint16_t qualifier, bool interval, struct wire_r
         if (interval) {
             if (result.leading_digits > max_leading_digits)
                 return SQLI_PROTO_ERROR;
-        } else if (result.leading_digits != (start == 0 ? year_digits : ordinary_digits)) {
+        } else if (result.leading_digits != (unsigned)(start == 0 ? year_digits : ordinary_digits)) {
             return SQLI_PROTO_ERROR;
         }
         unsigned integral_end = end > wire_second ? wire_second : end;

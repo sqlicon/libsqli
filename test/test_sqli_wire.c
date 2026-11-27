@@ -8,6 +8,7 @@
 #include "unity.h"
 #include "libsqli/sqli.h"
 #include "sqli_internal.h"
+#include "test_app_path.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -246,11 +247,7 @@ static void check_tag74_structure_for_path(const char *app_path)
     uint8_t buf[2048];
     uint8_t body[1024];
 
-    if (app_path != NULL) {
-        setenv("SQLI_IPC_APP_PATH", app_path, 1);
-    } else {
-        unsetenv("SQLI_IPC_APP_PATH");
-    }
+    TEST_ASSERT_EQUAL_INT(0, test_set_app_path(app_path));
 
     TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_create(&conn));
     strcpy(conn->username, "informix");
@@ -294,7 +291,7 @@ static void check_tag74_structure_for_path(const char *app_path)
     TEST_ASSERT_EQUAL_UINT8(0x00, body[next_tag_pos]);
     TEST_ASSERT_EQUAL_UINT8(0x7F, body[next_tag_pos + 1]);
 
-    unsetenv("SQLI_IPC_APP_PATH");
+    TEST_ASSERT_EQUAL_INT(0, test_set_app_path(NULL));
     sqli_destroy(conn);
 }
 

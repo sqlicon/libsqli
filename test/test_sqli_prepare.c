@@ -395,7 +395,7 @@ void test_result_column_name_negative_index(void)
     sqli_result_t r;
     memset(&r, 0, sizeof(r));
     r.column_count = 1;
-    TEST_ASSERT_NULL(sqli_result_column_name(&r, -1));
+    TEST_ASSERT_NULL(sqli_result_column_name(&r, (size_t)-1));
 }
 
 void test_result_column_name_out_of_bounds(void)
@@ -429,7 +429,7 @@ void test_result_column_type_negative_index(void)
     sqli_result_t r;
     memset(&r, 0, sizeof(r));
     r.column_count = 1;
-    TEST_ASSERT_EQUAL_INT(-1, sqli_result_column_type(&r, -1));
+    TEST_ASSERT_EQUAL_INT(-1, sqli_result_column_type(&r, (size_t)-1));
 }
 
 void test_result_column_type_out_of_bounds(void)

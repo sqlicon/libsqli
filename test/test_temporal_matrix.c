@@ -13,6 +13,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -467,7 +468,11 @@ static bool check_value(sqli_result_t *result, int column,
         sqli_interval_parts_t v;
         if (test_interval_parts(result, column, &v) != SQLI_OK)
             return false;
-        int decoded[] = {v.years, v.months, v.days, v.hours, v.minutes, v.seconds, test_fraction(v.nanosecond, v.range.fractional_digits)};
+        if (v.years > INT_MAX || v.months > INT_MAX || v.days > INT_MAX ||
+            v.hours > INT_MAX || v.minutes > INT_MAX || v.seconds > INT_MAX)
+            return false;
+        const int decoded[] = {(int)v.years, (int)v.months, (int)v.days, (int)v.hours, (int)v.minutes,
+                         (int)v.seconds, test_fraction(v.nanosecond, v.range.fractional_digits)};
         memcpy(fields, decoded, sizeof(fields));
         is_null = v.is_null;
         negative = v.negative;

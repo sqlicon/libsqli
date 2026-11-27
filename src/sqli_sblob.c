@@ -998,10 +998,11 @@ static sqli_status sblob_create_into(sqli_conn_t *conn, sqli_sblob_type type,
             uint16_t olen = (uint16_t)((olen_buf[0] << 8) | olen_buf[1]);
             if (olen > 0) {
                 uint8_t dump[128];
-                while (olen > 0) {
-                    size_t d = olen > sizeof(dump) ? sizeof(dump) : olen;
+                size_t left = olen; /* olen itself is needed for the padding below */
+                while (left > 0) {
+                    size_t d = left > sizeof(dump) ? sizeof(dump) : left;
                     if (sqli_tcp_read(fd, dump, d) != (ssize_t)d) return SQLI_IO_ERROR;
-                    olen -= d;
+                    left -= d;
                 }
             }
             if ((2 + olen) & 1u) { uint8_t pad; if (sqli_tcp_read(fd, &pad, 1) != 1) return SQLI_IO_ERROR; }
@@ -1011,10 +1012,11 @@ static sqli_status sblob_create_into(sqli_conn_t *conn, sqli_sblob_type type,
             uint16_t nlen = (uint16_t)((nlen_buf[0] << 8) | nlen_buf[1]);
             if (nlen > 0) {
                 uint8_t dump[128];
-                while (nlen > 0) {
-                    size_t d = nlen > sizeof(dump) ? sizeof(dump) : nlen;
+                size_t left = nlen; /* nlen itself is needed for the padding below */
+                while (left > 0) {
+                    size_t d = left > sizeof(dump) ? sizeof(dump) : left;
                     if (sqli_tcp_read(fd, dump, d) != (ssize_t)d) return SQLI_IO_ERROR;
-                    nlen -= d;
+                    left -= d;
                 }
             }
             if ((2 + nlen) & 1u) { uint8_t pad; if (sqli_tcp_read(fd, &pad, 1) != 1) return SQLI_IO_ERROR; }

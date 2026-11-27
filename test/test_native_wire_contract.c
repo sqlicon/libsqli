@@ -469,8 +469,8 @@ static bool check_describe(sqli_conn_t *conn)
                   field_count == (size_t)cases[i].columns;
         for (size_t col = 0; matches && col < field_count; col++) {
             const sqli_descriptor_field_t *field;
-            sqli_column_type type;
-            uint8_t precision, scale;
+            sqli_column_type type = SQLI_TYPE_CHAR;
+            uint8_t precision = 0, scale = 0;
             matches = sqli_descriptor_get_field(snapshot, col, &field) == SQLI_OK &&
                       sqli_descriptor_field_get_type(field, &type) == SQLI_OK &&
                       type == cases[i].types[col];

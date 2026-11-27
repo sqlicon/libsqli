@@ -338,7 +338,7 @@ sqli_status sqli_result_get_string_len(sqli_result_t *result, size_t col_index,
         return copy_result_buffer(NULL, 0, true, true, out, capacity, required, is_null);
     enum { scalar_text_capacity = 256 };
     char formatted[scalar_text_capacity] = {0};
-    size_t needed;
+    size_t needed = 0;
     uint8_t *lob = NULL, *converted = NULL;
     if (column->type == SQLI_TYPE_DECIMAL || column->type == SQLI_TYPE_MONEY) {
         sqli_decimal_t *value = NULL;

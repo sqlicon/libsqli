@@ -11,30 +11,46 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+# Embedding projects (add_subdirectory / FetchContent) get a plain library:
+# no -Werror, no sanitizers and no whole-program optimization forced on them.
+option(SQLI_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ${SQLI_IS_TOP_LEVEL})
+
 if (MSVC)
-    # Match the existing "warnings are errors" intent with MSVC-compatible flags.
-    add_compile_options(/W4 /WX)
-    # Minimize Release executable size: optimize for size instead of speed,
-    # let the linker discard unreferenced functions/data (important for the
-    # statically linked OpenSSL libs, which pull in far more than
-    # this project actually calls), and fold identical COMDATs. Whole-program
-    # optimization (/GL + LTCG) is required for /OPT:REF and /OPT:ICF to see
-    # across translation units, including into the static "sqli" library.
-    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-    add_compile_options(
-        $<$<CONFIG:Release>:/O1>
-        $<$<CONFIG:Release>:/Gw>
-    )
-    add_link_options(
-        $<$<CONFIG:Release>:/OPT:REF>
-        $<$<CONFIG:Release>:/OPT:ICF>
-    )
+    add_compile_options(/W4)
+    if (SQLI_WARNINGS_AS_ERRORS)
+        add_compile_options(/WX)
+    endif()
+    # The sources use <stdatomic.h>; MSVC only provides it behind this switch
+    # (Visual Studio 2022 17.5 or later). Public headers do not need it.
+    add_compile_options(/experimental:c11atomics)
+    if (SQLI_IS_TOP_LEVEL)
+        # Minimize Release executable size: optimize for size instead of speed,
+        # let the linker discard unreferenced functions/data (important for the
+        # statically linked OpenSSL libs, which pull in far more than
+        # this project actually calls), and fold identical COMDATs. Whole-program
+        # optimization (/GL + LTCG) is required for /OPT:REF and /OPT:ICF to see
+        # across translation units, including into the static "sqli" library.
+        # Not applied when embedded: /GL objects force LTCG onto the consumer.
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+        add_compile_options(
+            $<$<CONFIG:Release>:/O1>
+            $<$<CONFIG:Release>:/Gw>
+        )
+        add_link_options(
+            $<$<CONFIG:Release>:/OPT:REF>
+            $<$<CONFIG:Release>:/OPT:ICF>
+        )
+    endif()
 else()
     # Warnings: treat the codebase as if compiled with -Wall -Wextra -Werror -pedantic
-    add_compile_options(-Wall -Wextra -Werror -pedantic)
+    add_compile_options(-Wall -Wextra -pedantic)
+    if (SQLI_WARNINGS_AS_ERRORS)
+        add_compile_options(-Werror)
+    endif()
 endif()
 
-option(SQLI_ENABLE_SANITIZERS "Build with address/undefined sanitizers" ON)
+# A sanitized static library cannot be linked into an uninstrumented consumer
+option(SQLI_ENABLE_SANITIZERS "Build with address/undefined sanitizers" ${SQLI_IS_TOP_LEVEL})
 option(SQLI_ENABLE_LIVE_TESTS "Enable live Informix integration test(s)" OFF)
 set(SQLI_BUILD_TESTS_DEFAULT ${SQLI_IS_TOP_LEVEL})
 set(SQLI_BUILD_TOOLS_DEFAULT ${SQLI_IS_TOP_LEVEL})
@@ -143,6 +159,10 @@ target_link_libraries(sqli PUBLIC
     OpenSSL::Crypto
     Threads::Threads
 )
+if (WIN32)
+    # Winsock is part of the public link interface on Windows
+    target_link_libraries(sqli PUBLIC ws2_32)
+endif()
 add_library(sqlicon::sqli ALIAS sqli)
 
 # ----------------------------------------------------------------
@@ -155,6 +175,15 @@ if (SQLI_BUILD_TESTS)
         GIT_TAG v2.6.0
     )
     FetchContent_MakeAvailable(unity)
+    # Third-party target: do not inherit this directory's warnings-as-errors
+    # (Unity's own MSVC Debug warning level trips C5045 Spectre notes).
+    if (TARGET unity)
+        if (MSVC)
+            target_compile_options(unity PRIVATE /WX-)
+        else()
+            target_compile_options(unity PRIVATE -Wno-error)
+        endif()
+    endif()
 
     set(UNITY_SRC
         ${unity_SOURCE_DIR}/src/unity.c
@@ -182,8 +211,11 @@ if (SQLI_BUILD_TESTS)
         ${SQLI_TEST_SOURCES_COMMON}
         ${UNITY_SRC}
     )
-    if (NOT WIN32)
-        target_sources(sqli_test PRIVATE ${SQLI_TEST_SOURCES_POSIX})
+    if (WIN32)
+        target_sources(sqli_test PRIVATE ${SQLI_TEST_DIR}/test_app_path_win.c)
+    else()
+        target_sources(sqli_test PRIVATE ${SQLI_TEST_SOURCES_POSIX}
+            ${SQLI_TEST_DIR}/test_app_path_posix.c)
     endif()
     target_include_directories(sqli_test PRIVATE
         ${SQLI_INC_DIR}

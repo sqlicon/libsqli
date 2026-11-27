@@ -209,7 +209,7 @@ static sqli_status sqli_stmt_close_cursor_if_open(sqli_stmt_t *stmt)
         stmt->conn->state == SQLI_CONN_READY && stmt->stmt_id >= 0 &&
         !(atomic_load(&stmt->conn->lifecycle) & SQLI_CONN_DISCARDED)) {
         /* Preserve any active error info on connection across SQ_CLOSE */
-        sqli_error_info saved_info;
+        sqli_error_info saved_info = {0};
         char saved_errmsg[sizeof(stmt->conn->errmsg)];
         char saved_ctx[sizeof(stmt->conn->error_context)];
         uint16_t saved_op = stmt->conn->error_opcode;

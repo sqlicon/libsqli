@@ -593,9 +593,9 @@ static sqli_status receive_descriptor_field(sqli_conn_t *conn, int fd,
     sqli_descriptor_field_t *field = &descriptor->fields[index];
     sqli_status rc;
     if (conn != NULL && conn->caps.narrow_descriptor_names) {
-        uint16_t index;
-        rc = read_be16(conn, fd, &index);
-        if (rc == SQLI_OK) field->field_index = index;
+        uint16_t narrow_index;
+        rc = read_be16(conn, fd, &narrow_index);
+        if (rc == SQLI_OK) field->field_index = narrow_index;
     } else {
         rc = read_be32(conn, fd, &field->field_index);
     }

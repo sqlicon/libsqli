@@ -148,7 +148,7 @@ sqli_status sqli_result_get_int(sqli_result_t *result, size_t column, int32_t *o
 static sqli_status decimal_double(sqli_result_t *result, size_t column, double *out)
 {
     sqli_decimal_t *value = NULL;
-    sqli_decimal_parts_t parts;
+    sqli_decimal_parts_t parts = {0};
     sqli_status status = sqli_decimal_create(&value);
     if (status == SQLI_OK)
         status = sqli_result_get_decimal(result, column, value);

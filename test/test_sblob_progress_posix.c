@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "sqli_sblob_internal.h"
 #include "libsqli/sqli_sblob.h"
 #include "libsqli/sqli.h"
@@ -5,6 +6,9 @@
 #include "sqli_internal.h"
 
 #include <string.h>
+#include <pthread.h>
+#include <time.h>
+#include <errno.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -165,9 +169,123 @@ static void test_seek_minimum_offset_encoding_and_trailer(void)
     TEST_ASSERT_EQUAL_UINT8(1, request[23]); /* Relative seek. */
 }
 
+enum { create_response_capacity = 1024, long_name_length = 257, locator_length = 72,
+       create_request_capacity = 4096, fragment_delay_ns = 1000000 };
+struct create_response {
+    uint8_t bytes[create_response_capacity];
+    size_t length;
+    int status;
+};
+static void append_word(struct create_response *response, uint16_t value)
+{
+    TEST_ASSERT_TRUE(response->length <= sizeof(response->bytes) - 2);
+    response->bytes[response->length++] = (uint8_t)(value >> 8);
+    response->bytes[response->length++] = (uint8_t)value;
+}
+static void append_name(struct create_response *response, size_t length)
+{
+    TEST_ASSERT_TRUE(length <= UINT16_MAX);
+    append_word(response, (uint16_t)length);
+    TEST_ASSERT_TRUE(length <= sizeof(response->bytes) - response->length);
+    memset(response->bytes + response->length, 'x', length);
+    response->length += length;
+}
+static void *send_create_response(void *argument)
+{
+    struct create_response *response = argument;
+    response->status = -1;
+    /* This fixed create request has no embedded EOT sequence in its payload. */
+    uint8_t previous = 255, byte = 0;
+    for (size_t i = 0; i < create_request_capacity; ++i) {
+        if (read(sockets[1], &byte, 1) != 1) goto cleanup;
+        if (previous == 0 && byte == SQLI_SQ_EOT) break;
+        previous = byte;
+        if (i + 1 == create_request_capacity) goto cleanup;
+    }
+    /* Fragment the response independently of the parser's requested lengths. */
+    for (size_t sent = 0; sent < response->length;) {
+        size_t count = response->length - sent;
+        if (count > reader_chunk) count = reader_chunk;
+        ssize_t written = write(sockets[1], response->bytes + sent, count);
+        if (written <= 0) goto cleanup;
+        sent += (size_t)written;
+        struct timespec delay = {.tv_nsec = fragment_delay_ns};
+        if (nanosleep(&delay, NULL) != 0) goto cleanup;
+    }
+    response->status = 0;
+cleanup:
+    if (shutdown(sockets[1], SHUT_WR) != 0) response->status = -1;
+    return NULL;
+}
+static void check_create_name_padding(size_t owner_length, size_t type_length, int missing_pad)
+{
+    struct create_response response = {0};
+    append_word(&response, 103); /* SQ_FPROUTINE */
+    append_word(&response, 2); /* locator and descriptor */
+    append_word(&response, 44); /* opaque locator */
+    append_name(&response, owner_length);
+    if (missing_pad != 1) {
+        if (owner_length & 1u) response.bytes[response.length++] = 0;
+        append_name(&response, type_length);
+        if (missing_pad != 2) {
+            if (type_length & 1u) response.bytes[response.length++] = 0;
+            append_word(&response, 0); append_word(&response, 0); /* indicator, precision */
+            append_word(&response, 0); append_word(&response, locator_length);
+            memset(response.bytes + response.length, 0x5a, locator_length);
+            response.length += locator_length;
+            append_word(&response, SQLI_TYPE_INT);
+            append_word(&response, 0); append_word(&response, 0);
+            append_word(&response, 0); append_word(&response, 42);
+            append_word(&response, SQLI_SQ_EOT);
+        }
+    }
+    connection->lo_create_fphandle = 1; /* Bypass unrelated routine lookup. */
+    pthread_t sender;
+    TEST_ASSERT_EQUAL_INT(0, pthread_create(&sender, NULL, send_create_response, &response));
+    sqli_sblob_t *created = NULL;
+    sqli_status status = sqli_sblob_create(connection, SQLI_SBLOB_BLOB, NULL, &created);
+    TEST_ASSERT_EQUAL_INT(0, pthread_join(sender, NULL));
+    TEST_ASSERT_EQUAL_INT(0, response.status);
+    if (missing_pad != 0) {
+        TEST_ASSERT_EQUAL_INT(SQLI_IO_ERROR, status);
+        TEST_ASSERT_NULL(created);
+    } else {
+        TEST_ASSERT_EQUAL_INT(SQLI_OK, status);
+        TEST_ASSERT_NOT_NULL(created);
+        TEST_ASSERT_TRUE(created->open);
+        TEST_ASSERT_EQUAL_INT(42, created->lofd);
+        TEST_ASSERT_EQUAL_UINT(locator_length, created->locator_len);
+        for (size_t i = 0; i < created->locator_len; ++i)
+            TEST_ASSERT_EQUAL_HEX8(0x5a, created->locator[i]);
+        sqli_sblob_destroy(created);
+        uint8_t byte;
+        TEST_ASSERT_EQUAL_INT(0, recv(sockets[0], &byte, 1, MSG_DONTWAIT));
+    }
+}
+static void test_create_odd_names_and_chunked_drain(void)
+{
+    check_create_name_padding(long_name_length, long_name_length, 0);
+}
+static void test_create_even_names(void)
+{
+    check_create_name_padding(8, 4, 0);
+}
+static void test_create_missing_owner_padding(void)
+{
+    check_create_name_padding(long_name_length, 4, 1);
+}
+static void test_create_missing_type_padding(void)
+{
+    check_create_name_padding(8, long_name_length, 2);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
+    RUN_TEST(test_create_odd_names_and_chunked_drain);
+    RUN_TEST(test_create_even_names);
+    RUN_TEST(test_create_missing_owner_padding);
+    RUN_TEST(test_create_missing_type_padding);
     RUN_TEST(test_read_requires_complete_trailer);
     RUN_TEST(test_seek_minimum_offset_encoding_and_trailer);
     RUN_TEST(test_reader_failure_retains_37_confirmed_bytes);

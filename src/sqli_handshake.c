@@ -590,7 +590,6 @@ static sqli_status do_pam_handshake(sqli_conn_t *c)
             }
         }
     }
-    return SQLI_OK;
 }
 
 static bool hs_time_now(double *milliseconds)

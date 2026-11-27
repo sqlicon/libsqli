@@ -215,6 +215,15 @@ static sqli_status decimal_qualifier(const sqli_descriptor_field_t *field)
     return sqli_decimal_wire_size((uint16_t)field->encoded_length, &width);
 }
 
+sqli_status sqli_descriptor_field_get_encoded_length(const sqli_descriptor_field_t *field,
+                                                     uint32_t *out)
+{
+    if (field == NULL || out == NULL)
+        return SQLI_INVALID_ARGUMENT;
+    *out = field->encoded_length;
+    return SQLI_OK;
+}
+
 sqli_status sqli_descriptor_field_get_precision(const sqli_descriptor_field_t *field, uint8_t *out)
 {
     if (out == NULL)
