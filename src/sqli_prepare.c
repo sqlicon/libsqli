@@ -20,7 +20,7 @@
 #include "sqli_endian.h"
 #include <stdint.h>
 
-static void sqli_prepare_drain_pending_tail(sqli_conn_t *conn)
+void sqli_prepare_drain_pending_tail(sqli_conn_t *conn)
 {
     if (conn == NULL || conn->socket_fd < 0)
         return;

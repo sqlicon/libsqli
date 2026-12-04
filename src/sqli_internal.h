@@ -480,6 +480,7 @@ struct sqli_result {
  * ---------------------------------------------------------------- */
 
 sqli_status sqli_send_eot(int fd);
+void sqli_prepare_drain_pending_tail(sqli_conn_t *conn);
 sqli_status sqli_send_prepare(sqli_conn_t *conn, const char *sql);
 sqli_status sqli_send_prepare_keys(sqli_conn_t *conn, const char *sql, bool keys);
 sqli_status sqli_send_execute(int fd, int stmt_id);

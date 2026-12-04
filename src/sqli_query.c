@@ -44,6 +44,34 @@ static sqli_status sqli_validate_query_options(sqli_conn_t *conn,
     return SQLI_OK;
 }
 
+static sqli_status query_prepare(sqli_conn_t *conn, const char *sql, sqli_result_t *result)
+{
+    result->stmt_id = -1;
+    sqli_prepare_drain_pending_tail(conn);
+    set_error_context(conn, "query/prepare_send", SQLI_SQ_PREPARE);
+    sqli_status rc = sqli_send_prepare(conn, sql);
+    if (rc != SQLI_OK) {
+        set_error(conn, "failed to send prepare");
+        return rc;
+    }
+
+    set_error_context(conn, "query/prepare_recv", SQLI_SQ_PREPARE);
+    result->require_eot = true;
+    rc = sqli_receive_dispatch(conn->socket_fd, result, conn);
+    result->require_eot = false;
+    if (rc != SQLI_OK) {
+        if (!conn->error_info.has_error)
+            set_error(conn, "error receiving prepare response");
+        return rc;
+    }
+    if (!result->saw_eot || result->descriptor == NULL || result->stmt_id < 0) {
+        set_error(conn, "incomplete PREPARE response: expected DESCRIBE and EOT");
+        rc = sqli_conn_discard(conn);
+        return rc == SQLI_OK ? SQLI_PROTO_ERROR : rc;
+    }
+    return SQLI_OK;
+}
+
 sqli_status sqli_query_ex(sqli_conn_t *conn, const char *sql,
                           const sqli_query_options *options,
                           sqli_result_t **result)
@@ -81,22 +109,8 @@ sqli_status sqli_query_ex(sqli_conn_t *conn, const char *sql,
     r->at_before_first = true;
     r->at_after_last = false;
 
-    /* Phase 1: PREPARE — server returns DESCRIBE + DONE */
-    rc = sqli_send_prepare(conn, sql);
+    rc = query_prepare(conn, sql, r);
     if (rc != SQLI_OK) {
-        set_error_context(conn, "query/prepare_send", SQLI_SQ_PREPARE);
-        set_error(conn, "failed to send prepare");
-        free(r);
-        return rc;
-    }
-
-    set_error_context(conn, "query/prepare_recv", SQLI_SQ_PREPARE);
-    r->saw_done = false;
-    r->saw_error = false;
-    rc = sqli_receive_dispatch(conn->socket_fd, r, conn);
-    if (rc != SQLI_OK) {
-        if (!conn->error_info.has_error)
-            set_error(conn, "error receiving prepare response");
         sqli_result_destroy(r);
         return rc;
     }
@@ -108,13 +122,6 @@ sqli_status sqli_query_ex(sqli_conn_t *conn, const char *sql,
     }
 
     int stmt_id = r->stmt_id;
-    /* stmt_id == 0 is valid; only -1 (or negative) means "no statement" */
-    if (stmt_id < 0) {
-        set_error_context(conn, "query/prepare_recv", SQLI_SQ_PREPARE);
-        set_error(conn, "no statement ID from prepare");
-        sqli_result_destroy(r);
-        return SQLI_PROTO_ERROR;
-    }
 
     /* Reset EOF flag between phases */
     r->eof = 0;
@@ -358,19 +365,8 @@ sqli_status sqli_query_stream(sqli_conn_t *conn, const char *sql,
     r->at_before_first = true;
     r->at_after_last = false;
 
-    sqli_status rc = sqli_send_prepare(conn, sql);
+    sqli_status rc = query_prepare(conn, sql, r);
     if (rc != SQLI_OK) {
-        set_error_context(conn, "query_stream/prepare_send", SQLI_SQ_PREPARE);
-        set_error(conn, "failed to send prepare");
-        sqli_result_destroy(r);
-        return rc;
-    }
-
-    set_error_context(conn, "query_stream/prepare_recv", SQLI_SQ_PREPARE);
-    rc = sqli_receive_dispatch(conn->socket_fd, r, conn);
-    if (rc != SQLI_OK) {
-        if (!conn->error_info.has_error)
-            set_error(conn, "error receiving prepare response");
         sqli_result_destroy(r);
         return rc;
     }
@@ -382,12 +378,6 @@ sqli_status sqli_query_stream(sqli_conn_t *conn, const char *sql,
     }
 
     int stmt_id = r->stmt_id;
-    if (stmt_id < 0) {
-        set_error_context(conn, "query_stream/prepare_recv", SQLI_SQ_PREPARE);
-        set_error(conn, "no statement ID from prepare");
-        sqli_result_destroy(r);
-        return SQLI_PROTO_ERROR;
-    }
 
     r->eof = 0;
     int64_t delivered = 0;

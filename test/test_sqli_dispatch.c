@@ -47,21 +47,6 @@ static uint64_t monotonic_ms(void)
     return (uint64_t)tv.tv_sec * 1000ull + (uint64_t)tv.tv_usec / 1000ull;
 }
 
-static int count_frame_opcode(const uint8_t *buf, ssize_t len, uint8_t opcode)
-{
-    int count = 0;
-    if (buf == NULL || len < 8)
-        return 0;
-    for (ssize_t i = 0; i + 7 < len; i++) {
-        if (buf[i] == 0 && buf[i + 1] == SQLI_SQ_ID &&
-            buf[i + 4] == 0 && buf[i + 5] == opcode &&
-            buf[i + 6] == 0 && buf[i + 7] == SQLI_SQ_EOT) {
-            count++;
-        }
-    }
-    return count;
-}
-
 static size_t build_describe_response(uint8_t *buf, uint16_t nfields)
 {
     size_t p = 0;
@@ -932,74 +917,109 @@ void test_query_with_retry_nonreadonly_does_not_retry(void)
     TEST_ASSERT_LESS_OR_EQUAL_UINT64(150, t1 - t0);
 }
 
+struct query_peer {
+    int fd;
+    bool omit_describe;
+    unsigned opens, fetches, closes, releases, executes;
+    bool failed;
+};
+
+static void *serve_query(void *arg)
+{
+    struct query_peer *peer = arg;
+    uint8_t request[256], reply[256];
+    for (;;) {
+        /* These fixed requests contain no EOT sequence in their payloads. */
+        size_t used = 0;
+        do {
+            if (used == sizeof(request)) goto fail;
+            ssize_t n = read(peer->fd, request + used, 1);
+            if (n == 0 && used == 0) return NULL;
+            if (n != 1) goto fail;
+            ++used;
+        } while (used < 2 || request[used - 2] != 0 || request[used - 1] != SQLI_SQ_EOT);
+
+        size_t length = 0;
+        if (request[1] == SQLI_SQ_PREPARE) {
+            if (!peer->omit_describe) {
+                length = build_describe_response(reply, 2);
+                reply[3] = 2; /* SELECT */
+                reply[5] = 0; /* Valid server statement ID. */
+            }
+            length += build_done_response(reply + length, 0);
+        } else {
+            if (used < 8 || request[1] != SQLI_SQ_ID || request[2] || request[3]) goto fail;
+            switch (request[5]) {
+            case 3: /* CURNAME precedes OPEN */
+                ++peer->opens;
+                break;
+            case SQLI_SQ_NFETCH:
+                if (peer->fetches++ == 0)
+                    length = build_tuple_response_2int(reply, 42, 0);
+                length += build_done_response(reply + length, 1);
+                break;
+            case SQLI_SQ_CLOSE: ++peer->closes; break;
+            case SQLI_SQ_RELEASE: ++peer->releases; break;
+            case SQLI_SQ_EXECUTE: ++peer->executes; goto fail;
+            default: goto fail;
+            }
+        }
+        reply[length++] = 0;
+        reply[length++] = SQLI_SQ_EOT;
+        if (send(peer->fd, reply, length, MSG_NOSIGNAL) != (ssize_t)length) goto fail;
+    }
+fail:
+    peer->failed = true;
+    shutdown(peer->fd, SHUT_RDWR);
+    return NULL;
+}
+
+static void check_query_prepare(bool stream, bool omit_describe)
+{
+    int client, server;
+    TEST_ASSERT_EQUAL_INT(0, create_socket_pair(&client, &server));
+    sqli_conn_t *conn = NULL;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_create(&conn));
+    conn->socket_fd = client;
+    conn->state = SQLI_CONN_READY;
+    conn->autocommit = true;
+    uint8_t stale[32];
+    size_t size = build_done_response(stale, 0);
+    stale[size++] = 0;
+    stale[size++] = SQLI_SQ_EOT;
+    TEST_ASSERT_EQUAL_INT((int)size, write(server, stale, size));
+
+    struct query_peer peer = {.fd = server, .omit_describe = omit_describe};
+    pthread_t thread;
+    TEST_ASSERT_EQUAL_INT(0, pthread_create(&thread, NULL, serve_query, &peer));
+    sqli_result_t *result = NULL;
+    int64_t rows = 0;
+    sqli_status rc = stream ? sqli_query_stream(conn, "SELECT 42", NULL, NULL, &rows) :
+                              sqli_query(conn, "SELECT 42", &result);
+    if (result != NULL) rows = result->row_count;
+    sqli_result_destroy(result);
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_conn_discard(conn));
+    TEST_ASSERT_EQUAL_INT(0, pthread_join(thread, NULL));
+    close(server);
+    sqli_destroy(conn);
+    TEST_ASSERT_FALSE(peer.failed);
+    TEST_ASSERT_EQUAL_INT(omit_describe ? SQLI_PROTO_ERROR : SQLI_OK, rc);
+    TEST_ASSERT_EQUAL_UINT(0, peer.executes);
+    TEST_ASSERT_EQUAL_UINT(!omit_describe, peer.opens);
+    TEST_ASSERT_EQUAL_UINT(!omit_describe, peer.releases);
+    TEST_ASSERT_EQUAL_UINT(!omit_describe, peer.closes);
+    if (!omit_describe) {
+        TEST_ASSERT_TRUE(peer.fetches > 0);
+        if (!stream) TEST_ASSERT_EQUAL_INT64(1, rows);
+    }
+}
+
 void test_query_select_closes_once_and_destroy_sends_nothing(void)
 {
-    int read_fd = -1, write_fd = -1;
-    if (create_socket_pair(&read_fd, &write_fd) != 0)
-        TEST_IGNORE_MESSAGE("socketpair unavailable for dispatch test");
-
-    set_nonblocking(read_fd);
-    set_nonblocking(write_fd); /* prevent blocking reads when socket drains */
-
-    /* Set a receive timeout on write_fd so reads don't block forever */
-    struct timeval tv = {5, 0}; /* 5s */
-    setsockopt(write_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-    uint8_t resp[512];
-    size_t p = 0;
-
-    /* PREPARE response */
-    p += build_describe_response(resp + p, 1);
-    /* Force SELECT statement_type for query-ex fetch path coverage. */
-    resp[2] = 0;
-    resp[3] = 2;
-    p += build_done_response(resp + p, 0);
-    /* OPEN ack — EOT marks end of OPEN response group */
-    resp[p++] = 0; resp[p++] = SQLI_SQ_EOT;
-    /* FETCH response (first row) */
-    p += build_tuple_response_2int(resp + p, 42, 0);
-    p += build_done_response(resp + p, 1);
-    /* Second FETCH response (no more rows) */
-    p += build_done_response(resp + p, 1);
-    /* SQ_CLOSE control ack — EOT terminates this response group */
-    resp[p++] = 0; resp[p++] = SQLI_SQ_CLOSE;
-    resp[p++] = 0; resp[p++] = SQLI_SQ_EOT;
-
-    /* Write close/release responses after sqli_query sends each command,
-     * but since we're pre-batching, only provide close ack here.
-     * SQ_RELEASE ack is not needed — the dispatch exits after CLOSE EOT
-     * when no more data is peekable. */
-
-    TEST_ASSERT_EQUAL_INT((int)p, (int)write(read_fd, resp, p));
-
-    sqli_conn_t conn;
-    memset(&conn, 0, sizeof(conn));
-    conn.state = SQLI_CONN_READY;
-    conn.autocommit = true; /* Same default as sqli_create(). */
-    conn.socket_fd = write_fd;
-    conn.cursor_type = SQLI_CURSOR_FORWARD_ONLY;
-    conn.holdability = SQLI_CURSOR_CLOSE_AT_COMMIT;
-    sqli_result_t *result = NULL;
-    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_query(&conn, "SELECT 42", &result));
-    TEST_ASSERT_NOT_NULL(result);
-    TEST_ASSERT_EQUAL_INT(2, result->statement_type);
-    TEST_ASSERT_EQUAL_INT(1, result->row_count);
-    TEST_ASSERT_EQUAL_INT(-1, result->stmt_id);
-
-    uint8_t wire[4096];
-    ssize_t n = recv(read_fd, wire, sizeof(wire), 0);
-    TEST_ASSERT_GREATER_THAN_INT(0, n);
-    TEST_ASSERT_EQUAL_INT(1, count_frame_opcode(wire, n, SQLI_SQ_CLOSE));
-    TEST_ASSERT_EQUAL_INT(1, count_frame_opcode(wire, n, SQLI_SQ_RELEASE));
-
-    sqli_result_destroy(result);
-
-    uint8_t tail[64];
-    ssize_t after = recv(read_fd, tail, sizeof(tail), MSG_DONTWAIT);
-    TEST_ASSERT_TRUE(after == 0 || (after < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)));
-
-    close(read_fd);
-    close(write_fd);
+    check_query_prepare(false, false);
+    check_query_prepare(true, false);
+    check_query_prepare(false, true);
+    check_query_prepare(true, true);
 }
 
 void test_send_eot(void)
