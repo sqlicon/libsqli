@@ -65,18 +65,20 @@ size_t sqli_encode_decimal(uint8_t *buf, size_t buf_size,
     for (size_t i = 0; i < bcd_len; i++) {
         uint8_t hi = (2 * i     < precision) ? digits[2 * i]     : 0;
         uint8_t lo = (2 * i + 1 < precision) ? digits[2 * i + 1] : 0;
+        if (hi > 9 || lo > 9)
+            return 0;
         buf[3 + i] = (uint8_t)((hi << 4) | lo);
     }
 
     /* For negative values, apply 10's complement to BCD bytes */
     if (negative) {
-        int carry = 1;
+        unsigned int carry = 1;
         for (int i = (int)bcd_len - 1; i >= 0 && carry; i--) {
-            int lo_val = (9 - (buf[3 + i] & 0x0F)) + carry;
-            carry     = lo_val / 10;
-            int hi_val = (9 - (buf[3 + i] >> 4)) + carry;
-            carry     = hi_val / 10;
-            buf[3 + i] = (uint8_t)(((hi_val % 10) << 4) | (lo_val % 10));
+            unsigned int lo_val = (9u - (unsigned int)(buf[3 + i] & 0x0Fu)) + carry;
+            carry               = lo_val / 10u;
+            unsigned int hi_val = (9u - (unsigned int)(buf[3 + i] >> 4)) + carry;
+            carry               = hi_val / 10u;
+            buf[3 + i] = (uint8_t)(((hi_val % 10u) << 4) | (lo_val % 10u));
         }
     }
 
@@ -97,6 +99,8 @@ int sqli_decode_decimal(const uint8_t *buf, size_t buf_size,
 {
     if (buf == NULL || buf_size < 3 || scale == NULL ||
         negative == NULL || digits == NULL)
+        return -1;
+    if (precision == 0 || precision > 32)
         return -1;
 
     /* Length word */
@@ -120,15 +124,20 @@ int sqli_decode_decimal(const uint8_t *buf, size_t buf_size,
     if (bcd_len > sizeof(bcd_copy)) bcd_len = sizeof(bcd_copy);
     memcpy(bcd_copy, buf + 3, bcd_len);
 
+    for (size_t i = 0; i < bcd_len; i++) {
+        if ((bcd_copy[i] >> 4) > 9 || (bcd_copy[i] & 0x0F) > 9)
+            return -1;
+    }
+
     /* Undo 10's complement for negative values */
     if (*negative) {
-        int carry = 1;
+        unsigned int carry = 1;
         for (int i = (int)bcd_len - 1; i >= 0 && carry; i--) {
-            int lo_val = (9 - (bcd_copy[i] & 0x0F)) + carry;
-            carry     = lo_val / 10;
-            int hi_val = (9 - (bcd_copy[i] >> 4)) + carry;
-            carry     = hi_val / 10;
-            bcd_copy[i] = (uint8_t)(((hi_val % 10) << 4) | (lo_val % 10));
+            unsigned int lo_val = (9u - (unsigned int)(bcd_copy[i] & 0x0Fu)) + carry;
+            carry               = lo_val / 10u;
+            unsigned int hi_val = (9u - (unsigned int)(bcd_copy[i] >> 4)) + carry;
+            carry               = hi_val / 10u;
+            bcd_copy[i] = (uint8_t)(((hi_val % 10u) << 4) | (lo_val % 10u));
         }
     }
 
@@ -200,9 +209,13 @@ void sqli_decode_datetime(const uint8_t *buf, size_t buf_len,
                           int *hour, int *minute, int *second,
                           unsigned int *frac)
 {
-    *year = 1970; *month = 1; *day = 1;
-    *hour = 0;    *minute = 0; *second = 0;
-    if (frac != NULL) *frac = 0;
+    if (year != NULL)   *year = 1970;
+    if (month != NULL)  *month = 1;
+    if (day != NULL)    *day = 1;
+    if (hour != NULL)   *hour = 0;
+    if (minute != NULL) *minute = 0;
+    if (second != NULL) *second = 0;
+    if (frac != NULL)   *frac = 0;
 
     if (buf == NULL || buf_len < 3)
         return;
@@ -213,27 +226,40 @@ void sqli_decode_datetime(const uint8_t *buf, size_t buf_len,
     if (sqli_decode_decimal(buf, buf_len, 14, &scale, &neg, digits) < 0)
         return;
 
-    *year   = digits[0] * 1000 + digits[1] * 100 + digits[2] * 10 + digits[3];
-    *month  = digits[4] * 10  + digits[5];
-    *day    = digits[6] * 10  + digits[7];
-    *hour   = digits[8] * 10  + digits[9];
-    *minute = digits[10] * 10 + digits[11];
-    *second = digits[12] * 10 + digits[13];
+    if (year != NULL)   *year   = digits[0] * 1000 + digits[1] * 100 + digits[2] * 10 + digits[3];
+    if (month != NULL)  *month  = digits[4] * 10  + digits[5];
+    if (day != NULL)    *day    = digits[6] * 10  + digits[7];
+    if (hour != NULL)   *hour   = digits[8] * 10  + digits[9];
+    if (minute != NULL) *minute = digits[10] * 10 + digits[11];
+    if (second != NULL) *second = digits[12] * 10 + digits[13];
 }
 
 void sqli_days_to_ymd_ifx(int32_t ifx_days, int *y, int *m, int *d);
 
+static int32_t clamp_unix_days_to_ifx_days(int64_t unix_days)
+{
+    int64_t ifx = unix_days + 25568LL;
+    if (ifx > INT32_MAX)
+        return INT32_MAX;
+    if (ifx < INT32_MIN)
+        return INT32_MIN;
+    return (int32_t)ifx;
+}
+
 static int64_t ymd_to_days(int y, int m, int d)
 {
-    if (m <= 2) {
-        m += 12;
-        y -= 1;
+    int64_t yy = (int64_t)y;
+    int64_t mm = (int64_t)m;
+    int64_t dd = (int64_t)d;
+    if (mm <= 2) {
+        mm += 12;
+        yy -= 1;
     }
-    int64_t era = (y >= 0 ? y : y - 399) / 400;
-    unsigned yoe = (unsigned)(y - era * 400);
-    unsigned doy = (153 * (m - 3) + 2) / 5 + d - 1;
-    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    return era * 146097 + (int64_t)doe - 719468;
+    int64_t era = (yy >= 0 ? yy : yy - 399) / 400;
+    int64_t yoe = yy - era * 400;
+    int64_t doy = (153 * (mm - 3) + 2) / 5 + dd - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
 }
 
 int64_t sqli_timestamp_to_epoch_sec(const sqli_timestamp_t *ts)
@@ -241,9 +267,9 @@ int64_t sqli_timestamp_to_epoch_sec(const sqli_timestamp_t *ts)
     if (ts == NULL || ts->is_null) return 0;
     int64_t days = ymd_to_days(ts->year, ts->month, ts->day);
     int64_t sec = days * 86400LL;
-    sec += ts->hour * 3600LL;
-    sec += ts->minute * 60LL;
-    sec += ts->second;
+    sec += (int64_t)ts->hour * 3600LL;
+    sec += (int64_t)ts->minute * 60LL;
+    sec += (int64_t)ts->second;
     return sec;
 }
 
@@ -251,7 +277,17 @@ int64_t sqli_timestamp_to_epoch_ms(const sqli_timestamp_t *ts)
 {
     if (ts == NULL || ts->is_null) return 0;
     int64_t sec = sqli_timestamp_to_epoch_sec(ts);
-    return sec * 1000LL + (ts->microsecond / 1000);
+    int64_t sub_ms = (int64_t)(ts->microsecond / 1000);
+    if (sec > INT64_MAX / 1000LL)
+        return INT64_MAX;
+    if (sec < INT64_MIN / 1000LL)
+        return INT64_MIN;
+    int64_t base = sec * 1000LL;
+    if (sub_ms > 0 && base > INT64_MAX - sub_ms)
+        return INT64_MAX;
+    if (sub_ms < 0 && base < INT64_MIN - sub_ms)
+        return INT64_MIN;
+    return base + sub_ms;
 }
 
 int32_t sqli_timestamp_to_epoch_days(const sqli_timestamp_t *ts)
@@ -278,7 +314,7 @@ void sqli_timestamp_from_epoch_sec(sqli_timestamp_t *ts, int64_t sec)
     ts->second = (int)(rem % 60LL);
 
     int y = 0, m = 0, d = 0;
-    sqli_days_to_ymd_ifx((int32_t)days + 25568, &y, &m, &d);
+    sqli_days_to_ymd_ifx(clamp_unix_days_to_ifx_days(days), &y, &m, &d);
     ts->year = y;
     ts->month = m;
     ts->day = d;
@@ -304,7 +340,7 @@ void sqli_timestamp_from_epoch_days(sqli_timestamp_t *ts, int32_t days)
     memset(ts, 0, sizeof(*ts));
     ts->is_null = false;
     int y = 0, m = 0, d = 0;
-    sqli_days_to_ymd_ifx(days + 25568, &y, &m, &d);
+    sqli_days_to_ymd_ifx(clamp_unix_days_to_ifx_days((int64_t)days), &y, &m, &d);
     ts->year = y;
     ts->month = m;
     ts->day = d;

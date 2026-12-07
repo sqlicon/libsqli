@@ -33,32 +33,60 @@
  *     [2] tag 127: END
  */
 
-/* Helper: write a 2-byte BE value into buf at pos, return next pos */
-static size_t w16(uint8_t *buf, size_t pos, uint16_t val)
+/* Bounds-checked writers for ASC-BINARY encoding */
+static bool w8_checked(uint8_t *buf, size_t buf_size, size_t *pos, uint8_t val)
 {
-    buf[pos] = (uint8_t)((val >> 8) & 0xFF);
-    buf[pos + 1] = (uint8_t)(val & 0xFF);
-    return pos + 2;
+    if (*pos >= buf_size)
+        return false;
+    buf[(*pos)++] = val;
+    return true;
 }
 
-/* Helper: write a 4-byte BE value into buf at pos, return next pos */
-static size_t w32(uint8_t *buf, size_t pos, uint32_t val)
+static bool w16_checked(uint8_t *buf, size_t buf_size, size_t *pos, uint16_t val)
 {
-    buf[pos] = (uint8_t)((val >> 24) & 0xFF);
-    buf[pos + 1] = (uint8_t)((val >> 16) & 0xFF);
-    buf[pos + 2] = (uint8_t)((val >> 8) & 0xFF);
-    buf[pos + 3] = (uint8_t)(val & 0xFF);
-    return pos + 4;
+    if (*pos > buf_size || buf_size - *pos < 2)
+        return false;
+    buf[*pos] = (uint8_t)((val >> 8) & 0xFF);
+    buf[*pos + 1] = (uint8_t)(val & 0xFF);
+    *pos += 2;
+    return true;
 }
 
-/* Helper: write a string (no length prefix) into buf at pos, return next pos */
-static size_t wstr(uint8_t *buf, size_t pos, const char *s)
+static bool w32_checked(uint8_t *buf, size_t buf_size, size_t *pos, uint32_t val)
+{
+    if (*pos > buf_size || buf_size - *pos < 4)
+        return false;
+    buf[*pos] = (uint8_t)((val >> 24) & 0xFF);
+    buf[*pos + 1] = (uint8_t)((val >> 16) & 0xFF);
+    buf[*pos + 2] = (uint8_t)((val >> 8) & 0xFF);
+    buf[*pos + 3] = (uint8_t)(val & 0xFF);
+    *pos += 4;
+    return true;
+}
+
+static bool wbytes_checked(uint8_t *buf, size_t buf_size, size_t *pos,
+                           const void *src, size_t len)
+{
+    if (*pos > buf_size || buf_size - *pos < len)
+        return false;
+    if (len > 0)
+        memcpy(buf + *pos, src, len);
+    *pos += len;
+    return true;
+}
+
+/* Write a length-prefixed NUL-terminated string: [len+1 (2B BE)][bytes][NUL].
+ * Both the length prefix and payload use the exact same bounded length. */
+static bool wstr_z_checked(uint8_t *buf, size_t buf_size, size_t *pos, const char *s)
 {
     if (s == NULL)
-        return pos;
-    size_t len = strnlen(s, 256);
-    memcpy(buf + pos, s, len);
-    return pos + len;
+        s = "";
+    size_t len = strnlen(s, 0xFFFEu);
+    if (!w16_checked(buf, buf_size, pos, (uint16_t)(len + 1)))
+        return false;
+    if (!wbytes_checked(buf, buf_size, pos, s, len))
+        return false;
+    return w8_checked(buf, buf_size, pos, 0);
 }
 
 static void sqli_get_ipc_app_path(char *buf, size_t buf_size)
@@ -102,130 +130,95 @@ static void sqli_get_ipc_app_path(char *buf, size_t buf_size)
 size_t sqli_asc_encode_conreq(sqli_conn_t *c, uint8_t *buf, size_t buf_size,
                               const char *transport)
 {
-    if (buf == NULL || buf_size < 64)
+    if (c == NULL || buf == NULL || buf_size < 64)
         return 0;
 
     size_t p = 0;
 
     /* Tag 100: ASC-BINARY wrapper */
-    p = w16(buf, p, SQLI_TAG_ASC_BINARY);
+    if (!w16_checked(buf, buf_size, &p, SQLI_TAG_ASC_BINARY)) return 0;
 
     /* Tag 101: Version/Capability block */
-    p = w16(buf, p, SQLI_TAG_VERSION_CAPS);
+    if (!w16_checked(buf, buf_size, &p, SQLI_TAG_VERSION_CAPS)) return 0;
 
     /* Protocol version */
-    p = w32(buf, p, SQLI_PROTO_VERSION);
+    if (!w32_checked(buf, buf_size, &p, SQLI_PROTO_VERSION)) return 0;
 
     /* Float type: length(2) + "IEEEM"(5) + NUL(1) = 8 */
-    uint8_t float_type[] = "IEEEM";
-    p = w16(buf, p, (uint16_t)(sizeof(float_type))); /* includes NUL */
-    p = wstr(buf, p, (const char *)float_type);
-    buf[p++] = 0; /* NUL terminator */
+    if (!wstr_z_checked(buf, buf_size, &p, "IEEEM")) return 0;
 
     /* Tag 108: Product type — 12 bytes: "sqlexec" + 5 NULs (matches Client/server format) */
-    p = w16(buf, p, SQLI_TAG_PRODUCT_TYPE);
+    if (!w16_checked(buf, buf_size, &p, SQLI_TAG_PRODUCT_TYPE)) return 0;
     const char product_type[12] = {'s','q','l','e','x','e','c',0,0,0,0,0};
-    memcpy(buf + p, product_type, 12);
-    p += 12;
+    if (!wbytes_checked(buf, buf_size, &p, product_type, 12)) return 0;
 
     /* Product version: "9.280" + NUL */
-    const char *version = "9.280";
-    p = w16(buf, p, (uint16_t)(strlen(version) + 1));
-    p = wstr(buf, p, version);
-    buf[p++] = 0;
+    if (!wstr_z_checked(buf, buf_size, &p, "9.280")) return 0;
 
     /* RDS number: "RDS#R000000" + NUL — no tag, matches Client */
-    const char *rds = "RDS#R000000";
-    size_t rds_len = strlen(rds);  /* 10 */
-    p = w16(buf, p, (uint16_t)(rds_len + 1));
-    p = wstr(buf, p, rds);
-    buf[p++] = 0;
+    if (!wstr_z_checked(buf, buf_size, &p, "RDS#R000000")) return 0;
 
     /* App ID: "sqli" + NUL */
-    const char *app_id = "sqli";
-    p = w16(buf, p, (uint16_t)(strlen(app_id) + 1));
-    p = wstr(buf, p, app_id);
-    buf[p++] = 0;
+    if (!wstr_z_checked(buf, buf_size, &p, "sqli")) return 0;
 
     /* Capabilities */
-    p = w32(buf, p, SQLI_CLIENT_CAP_1);  /* Cap_1 */
-    p = w32(buf, p, 0);                   /* Cap_2 */
-    p = w32(buf, p, 0);                   /* Cap_3 */
-    p = w16(buf, p, 1);                   /* flags = 1 */
+    if (!w32_checked(buf, buf_size, &p, SQLI_CLIENT_CAP_1)) return 0;  /* Cap_1 */
+    if (!w32_checked(buf, buf_size, &p, 0)) return 0;                  /* Cap_2 */
+    if (!w32_checked(buf, buf_size, &p, 0)) return 0;                  /* Cap_3 */
+    if (!w16_checked(buf, buf_size, &p, 1)) return 0;                  /* flags = 1 */
 
     /* Username — len(2) + data + NUL */
-    const char *user = c->username;
-    if (user == NULL)
-        user = "";
-    size_t user_len = (size_t)strlen(user);
-    p = w16(buf, p, (uint16_t)(user_len + 1));
-    p = wstr(buf, p, user);
-    buf[p++] = 0;
+    if (!wstr_z_checked(buf, buf_size, &p, c->username)) return 0;
 
     /* Password — len(2) + data + NUL */
-    const char *pass = c->password;
-    if (pass == NULL)
-        pass = "";
-    size_t pass_len = (size_t)strlen(pass);
-    p = w16(buf, p, (uint16_t)(pass_len + 1));
-    p = wstr(buf, p, pass);
-    buf[p++] = 0;
+    if (!wstr_z_checked(buf, buf_size, &p, c->password)) return 0;
 
     /* Protocol name: 8 bytes, no length prefix: "ol" + 6 NULs (matches Client) */
     {
         uint8_t proto_name[8] = {0};
         memcpy(proto_name, "ol", 2);
-        memcpy(buf + p, proto_name, 8);
-        p += 8;
+        if (!wbytes_checked(buf, buf_size, &p, proto_name, 8)) return 0;
     }
 
     /* Protocol version: 4-byte BE integer = 61 */
-    p = w32(buf, p, SQLI_PROTO_VERSION);
+    if (!w32_checked(buf, buf_size, &p, SQLI_PROTO_VERSION)) return 0;
 
     /* Transport: fixed 8 bytes, no length prefix: "tlitcp"/"ipcstr" + NULs */
     {
         uint8_t transport_name[8] = {0};
         if (transport != NULL) {
-            size_t tlen = strlen(transport);
-            if (tlen > 7) tlen = 7;
+            size_t tlen = strnlen(transport, 7);
             memcpy(transport_name, transport, tlen);
         } else {
             memcpy(transport_name, "tlitcp", 6);
         }
-        memcpy(buf + p, transport_name, 8);
-        p += 8;
+        if (!wbytes_checked(buf, buf_size, &p, transport_name, 8)) return 0;
     }
 
     /* Network level: 4-byte int (matches Client driver) */
-    p = w32(buf, p, 1);
+    if (!w32_checked(buf, buf_size, &p, 1)) return 0;
 
     /* Tag 104: Statement options — type=11, stmtoptions=3 (ASF_AMBIG_SEOL) */
-    p = w16(buf, p, SQLI_TAG_STMT_OPTIONS);
-    p = w16(buf, p, 11);
-    p = w32(buf, p, 3u);
+    if (!w16_checked(buf, buf_size, &p, SQLI_TAG_STMT_OPTIONS)) return 0;
+    if (!w16_checked(buf, buf_size, &p, 11)) return 0;
+    if (!w32_checked(buf, buf_size, &p, 3u)) return 0;
 
     /* Servername — len(2) + data + NUL */
-    const char *srv = c->server;
-    if (srv == NULL)
-        srv = "";
-    size_t srv_len = (size_t)strlen(srv);
-    p = w16(buf, p, (uint16_t)(srv_len + 1));
-    p = wstr(buf, p, srv);
-    buf[p++] = 0;
+    if (!wstr_z_checked(buf, buf_size, &p, c->server)) return 0;
 
     /* Database name — Client sends empty (opened via SQ_DBOPEN later) */
-    p = w16(buf, p, 0);
+    if (!w16_checked(buf, buf_size, &p, 0)) return 0;
 
     /* Reserved: four shorts = 0 */
-    p = w16(buf, p, 0);
-    p = w16(buf, p, 0);
-    p = w16(buf, p, 0);
-    p = w16(buf, p, 0);
+    if (!w16_checked(buf, buf_size, &p, 0)) return 0;
+    if (!w16_checked(buf, buf_size, &p, 0)) return 0;
+    if (!w16_checked(buf, buf_size, &p, 0)) return 0;
+    if (!w16_checked(buf, buf_size, &p, 0)) return 0;
 
     /* Tag 106: Environment variables — match Client env vars */
-    p = w16(buf, p, SQLI_TAG_ENV_VARS);
+    if (!w16_checked(buf, buf_size, &p, SQLI_TAG_ENV_VARS)) return 0;
     size_t env_start = p;
-    p = w16(buf, p, 0); /* placeholder for count */
+    if (!w16_checked(buf, buf_size, &p, 0)) return 0; /* placeholder for count */
 
     /* Helper: write one env var (name + value), return count added */
     typedef struct { const char *name; const char *value; } env_pair;
@@ -240,15 +233,12 @@ size_t sqli_asc_encode_conreq(sqli_conn_t *c, uint8_t *buf, size_t buf_size,
     size_t num_env = sizeof(env_pairs) / sizeof(env_pairs[0]);
     size_t env_count = 0;
     for (size_t k = 0; k < num_env; k++) {
-        size_t name_len = strlen(env_pairs[k].name);
-        size_t val_len = strlen(env_pairs[k].value);
-        if (p + 2 + name_len + 1 + 2 + val_len + 1 < buf_size) {
-            p = w16(buf, p, (uint16_t)(name_len + 1));
-            p = wstr(buf, p, env_pairs[k].name);
-            buf[p++] = 0;
-            p = w16(buf, p, (uint16_t)(val_len + 1));
-            p = wstr(buf, p, env_pairs[k].value);
-            buf[p++] = 0;
+        size_t name_len = strnlen(env_pairs[k].name, 0xFFFEu);
+        size_t val_len = strnlen(env_pairs[k].value, 0xFFFEu);
+        size_t entry_len = 2 + name_len + 1 + 2 + val_len + 1;
+        if (entry_len < buf_size - p) {
+            if (!wstr_z_checked(buf, buf_size, &p, env_pairs[k].name)) return 0;
+            if (!wstr_z_checked(buf, buf_size, &p, env_pairs[k].value)) return 0;
             env_count++;
         }
     }
@@ -257,51 +247,45 @@ size_t sqli_asc_encode_conreq(sqli_conn_t *c, uint8_t *buf, size_t buf_size,
     buf[env_start + 1] = (uint8_t)(env_count & 0xFF);
 
     /* Tag 107: Environment info */
-    p = w16(buf, p, SQLI_TAG_ENV_INFO);
-    p = w32(buf, p, 0);  /* reserved */
+    if (!w16_checked(buf, buf_size, &p, SQLI_TAG_ENV_INFO)) return 0;
+    if (!w32_checked(buf, buf_size, &p, 0)) return 0;  /* reserved */
 
     /* Process ID */
-    p = w32(buf, p, (uint32_t)getpid());
+    if (!w32_checked(buf, buf_size, &p, (uint32_t)getpid())) return 0;
 
     /* Thread ID (use 0 as placeholder for real thread ID) */
-    p = w32(buf, p, 0);
+    if (!w32_checked(buf, buf_size, &p, 0)) return 0;
 
     /* Hostname — len(2) + data + NUL */
     char hostname[256];
     hostname[0] = '\0';
     if (gethostname(hostname, sizeof(hostname) - 1) != 0)
         snprintf(hostname, sizeof(hostname), "localhost");
-    size_t host_len = strlen(hostname);
-    p = w16(buf, p, (uint16_t)(host_len + 1));
-    p = wstr(buf, p, hostname);
-    buf[p++] = 0;
+    hostname[sizeof(hostname) - 1] = '\0';
+    if (!wstr_z_checked(buf, buf_size, &p, hostname)) return 0;
 
     /* 2-byte reserved (matches Client encodeEnvPInfo) */
-    p = w16(buf, p, 0);
+    if (!w16_checked(buf, buf_size, &p, 0)) return 0;
 
     /* CWD — len(2) + data + NUL */
     char cwd[512];
     cwd[0] = '\0';
     if (getcwd(cwd, sizeof(cwd) - 1) == NULL)
         snprintf(cwd, sizeof(cwd), ".");
-    size_t cwd_len = strlen(cwd);
-    p = w16(buf, p, (uint16_t)(cwd_len + 1));
-    p = wstr(buf, p, cwd);
-    buf[p++] = 0;
+    cwd[sizeof(cwd) - 1] = '\0';
+    if (!wstr_z_checked(buf, buf_size, &p, cwd)) return 0;
 
     /* Tag 116: App name block — len(2) + data + NUL */
     const char *app_name = "libsqli";
-    size_t app_len = (size_t)strlen(app_name);
-    p = w16(buf, p, SQLI_TAG_APP_NAME);
-    p = w16(buf, p, (uint16_t)(10 + app_len + 1));
-    p = w32(buf, p, 0);
-    p = w32(buf, p, 0);
-    p = w16(buf, p, (uint16_t)(app_len + 1));
-    p = wstr(buf, p, app_name);
-    buf[p++] = 0;
+    size_t app_len = strlen(app_name);
+    if (!w16_checked(buf, buf_size, &p, SQLI_TAG_APP_NAME)) return 0;
+    if (!w16_checked(buf, buf_size, &p, (uint16_t)(10 + app_len + 1))) return 0;
+    if (!w32_checked(buf, buf_size, &p, 0)) return 0;
+    if (!w32_checked(buf, buf_size, &p, 0)) return 0;
+    if (!wstr_z_checked(buf, buf_size, &p, app_name)) return 0;
 
     /* Tag 127: End marker */
-    p = w16(buf, p, SQLI_TAG_END);
+    if (!w16_checked(buf, buf_size, &p, SQLI_TAG_END)) return 0;
 
     return p;
 }
@@ -363,7 +347,7 @@ size_t sqli_asc_encode_ipc_preamble(sqli_conn_t *c, uint8_t *buf, size_t buf_siz
                                     const char *transport)
 {
     (void)transport; /* Always "ipcstr" for Unix socket connections */
-    if (buf == NULL || buf_size < 512)
+    if (c == NULL || buf == NULL || buf_size < 512)
         return 0;
 
     const char *dl = c->db_locale && c->db_locale[0]

@@ -335,3 +335,32 @@ void test_sl_encode_too_small(void)
     size_t n = sqli_wire_encode_sl_header(buf, 4, 100, 1, 60, 0);
     TEST_ASSERT_EQUAL_UINT(0, n);
 }
+
+void test_asc_encode_conreq_bounds_and_null_conn(void)
+{
+    uint8_t full[2048];
+    TEST_ASSERT_EQUAL_UINT(0, sqli_asc_encode_conreq(NULL, full, sizeof(full), "tlitcp"));
+    TEST_ASSERT_EQUAL_UINT(0, sqli_asc_encode_ipc_preamble(NULL, full, sizeof(full), "ipcstr"));
+
+    sqli_conn_t *conn = NULL;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_create(&conn));
+    strcpy(conn->username, "informix");
+    strcpy(conn->password, "secret");
+    strcpy(conn->server, "ol_test");
+
+    size_t full_len = sqli_asc_encode_conreq(conn, full, sizeof(full), "tlitcp");
+    TEST_ASSERT_GREATER_THAN_UINT(64, full_len);
+    TEST_ASSERT_LESS_OR_EQUAL_UINT(sizeof(full), full_len);
+
+    /* Every buffer smaller than full_len (including >= 64) must fail cleanly without OOB write. */
+    uint8_t small_buf[128];
+    TEST_ASSERT_EQUAL_UINT(0, sqli_asc_encode_conreq(conn, small_buf, 64, "tlitcp"));
+    TEST_ASSERT_EQUAL_UINT(0, sqli_asc_encode_conreq(conn, small_buf, sizeof(small_buf), "tlitcp"));
+
+    uint8_t *exact = malloc(full_len);
+    TEST_ASSERT_NOT_NULL(exact);
+    TEST_ASSERT_EQUAL_UINT(full_len, sqli_asc_encode_conreq(conn, exact, full_len, "tlitcp"));
+    free(exact);
+
+    sqli_destroy(conn);
+}

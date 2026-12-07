@@ -52,6 +52,7 @@ endif()
 # A sanitized static library cannot be linked into an uninstrumented consumer
 option(SQLI_ENABLE_SANITIZERS "Build with address/undefined sanitizers" ${SQLI_IS_TOP_LEVEL})
 option(SQLI_ENABLE_LIVE_TESTS "Enable live Informix integration test(s)" OFF)
+option(SQLI_ENABLE_CBMC "Enable CBMC bounded model checking verification tests" OFF)
 set(SQLI_BUILD_TESTS_DEFAULT ${SQLI_IS_TOP_LEVEL})
 set(SQLI_BUILD_TOOLS_DEFAULT ${SQLI_IS_TOP_LEVEL})
 set(SQLI_BUILD_CLI_DEFAULT ${SQLI_IS_TOP_LEVEL})
@@ -588,6 +589,179 @@ if (SQLI_BUILD_CLI)
                 ENVIRONMENT "LSAN_OPTIONS=detect_leaks=0")
         endif()
     endif()
+endif()
+
+# ----------------------------------------------------------------
+# CBMC bounded model checking harnesses (opt-in via -DSQLI_ENABLE_CBMC=ON)
+# ----------------------------------------------------------------
+
+if (SQLI_ENABLE_CBMC)
+    enable_testing()
+    find_program(CBMC_EXECUTABLE cbmc)
+    if (NOT CBMC_EXECUTABLE)
+        message(FATAL_ERROR "SQLI_ENABLE_CBMC=ON requires 'cbmc' in PATH")
+    endif()
+    message(STATUS "CBMC verification enabled: ${CBMC_EXECUTABLE}")
+
+    set(SQLI_CBMC_DIR ${SQLI_TEST_DIR}/cbmc)
+    set(SQLI_CBMC_COMMON_FLAGS
+        -I${SQLI_INC_DIR}
+        -I${SQLI_SRC_DIR}
+        -I${SQLI_GENERATED_INC_DIR}
+        --bounds-check
+        --pointer-check
+        --signed-overflow-check
+        --pointer-overflow-check
+        --undefined-shift-check
+        --div-by-zero-check
+        --slice-formula
+        --verbosity 4
+    )
+
+    function(sqli_add_cbmc_test)
+        cmake_parse_arguments(ARG "UNWIND_ASSERT" "NAME;FUNCTION;UNWIND" "SOURCES;EXTRA_FLAGS" ${ARGN})
+        set(cmd ${CBMC_EXECUTABLE} ${ARG_SOURCES} ${SQLI_CBMC_COMMON_FLAGS} --function ${ARG_FUNCTION})
+        if (DEFINED ARG_UNWIND)
+            list(APPEND cmd --unwind ${ARG_UNWIND})
+        endif()
+        if (ARG_UNWIND_ASSERT)
+            list(APPEND cmd --unwinding-assertions)
+        endif()
+        if (ARG_EXTRA_FLAGS)
+            list(APPEND cmd ${ARG_EXTRA_FLAGS})
+        endif()
+        add_test(NAME cbmc_${ARG_NAME} COMMAND ${cmd})
+        set_tests_properties(cbmc_${ARG_NAME} PROPERTIES LABELS "cbmc")
+    endfunction()
+
+    # src/sqli_asc.c
+    sqli_add_cbmc_test(NAME asc_b64_encode
+        FUNCTION harness_b64_encode
+        SOURCES ${SQLI_CBMC_DIR}/cbmc_sqli_asc.c
+        UNWIND 20 UNWIND_ASSERT)
+    sqli_add_cbmc_test(NAME asc_encode_conreq_bounds
+        FUNCTION harness_encode_conreq_bounds
+        SOURCES ${SQLI_CBMC_DIR}/cbmc_sqli_asc.c
+        UNWIND 25)
+    sqli_add_cbmc_test(NAME asc_encode_conreq_null_conn
+        FUNCTION harness_encode_conreq_null_conn
+        SOURCES ${SQLI_CBMC_DIR}/cbmc_sqli_asc.c
+        UNWIND 20)
+    sqli_add_cbmc_test(NAME asc_encode_ipc_preamble
+        FUNCTION harness_encode_ipc_preamble
+        SOURCES ${SQLI_CBMC_DIR}/cbmc_sqli_asc.c
+        UNWIND 75)
+    sqli_add_cbmc_test(NAME asc_encode_ipc_preamble_null_conn
+        FUNCTION harness_encode_ipc_preamble_null_conn
+        SOURCES ${SQLI_CBMC_DIR}/cbmc_sqli_asc.c
+        UNWIND 20)
+
+    # src/ifx_errmsg.c
+    sqli_add_cbmc_test(NAME ifx_errmsg_lookup
+        FUNCTION harness_errmsg_lookup
+        SOURCES ${SQLI_SRC_DIR}/ifx_errmsg.c ${SQLI_CBMC_DIR}/cbmc_ifx_errmsg.c
+        UNWIND 12)
+    sqli_add_cbmc_test(NAME ifx_errmsg_get_null_out
+        FUNCTION harness_errmsg_get_null_out
+        SOURCES ${SQLI_SRC_DIR}/ifx_errmsg.c ${SQLI_CBMC_DIR}/cbmc_ifx_errmsg.c
+        UNWIND 12)
+    sqli_add_cbmc_test(NAME ifx_errmsg_get_zero_outsz
+        FUNCTION harness_errmsg_get_zero_outsz
+        SOURCES ${SQLI_SRC_DIR}/ifx_errmsg.c ${SQLI_CBMC_DIR}/cbmc_ifx_errmsg.c
+        UNWIND 12)
+
+    # src/sqli_decimal_codec.c
+    sqli_add_cbmc_test(NAME decimal_wire_size
+        FUNCTION harness_decimal_wire_size
+        SOURCES ${SQLI_SRC_DIR}/sqli_decimal_codec.c ${SQLI_SRC_DIR}/sqli_decimal.c
+                ${SQLI_CBMC_DIR}/cbmc_decimal_codec.c)
+    sqli_add_cbmc_test(NAME decimal_decode_wire
+        FUNCTION harness_decimal_decode_wire
+        SOURCES ${SQLI_SRC_DIR}/sqli_decimal_codec.c ${SQLI_SRC_DIR}/sqli_decimal.c
+                ${SQLI_CBMC_DIR}/cbmc_decimal_codec.c
+        UNWIND 36 UNWIND_ASSERT)
+    sqli_add_cbmc_test(NAME decimal_encode_wire
+        FUNCTION harness_decimal_encode_wire
+        SOURCES ${SQLI_SRC_DIR}/sqli_decimal_codec.c ${SQLI_SRC_DIR}/sqli_decimal.c
+                ${SQLI_CBMC_DIR}/cbmc_decimal_codec.c
+        UNWIND 20 UNWIND_ASSERT)
+
+    # src/sqli_temporal_codec.c
+    sqli_add_cbmc_test(NAME temporal_decode_range
+        FUNCTION harness_temporal_decode_range
+        SOURCES ${SQLI_SRC_DIR}/sqli_temporal_codec.c ${SQLI_SRC_DIR}/sqli_temporal.c
+                ${SQLI_CBMC_DIR}/cbmc_temporal_codec.c)
+    sqli_add_cbmc_test(NAME date_decode_wire
+        FUNCTION harness_date_decode_wire
+        SOURCES ${SQLI_SRC_DIR}/sqli_temporal_codec.c ${SQLI_SRC_DIR}/sqli_temporal.c
+                ${SQLI_CBMC_DIR}/cbmc_temporal_codec.c
+        UNWIND 16 UNWIND_ASSERT)
+    sqli_add_cbmc_test(NAME date_encode_wire
+        FUNCTION harness_date_encode_wire
+        SOURCES ${SQLI_SRC_DIR}/sqli_temporal_codec.c ${SQLI_SRC_DIR}/sqli_temporal.c
+                ${SQLI_CBMC_DIR}/cbmc_temporal_codec.c
+        UNWIND 16 UNWIND_ASSERT)
+    sqli_add_cbmc_test(NAME datetime_decode_wire
+        FUNCTION harness_datetime_decode_wire
+        SOURCES ${SQLI_SRC_DIR}/sqli_temporal_codec.c ${SQLI_SRC_DIR}/sqli_temporal.c
+                ${SQLI_CBMC_DIR}/cbmc_temporal_codec.c
+        UNWIND 16 UNWIND_ASSERT)
+    sqli_add_cbmc_test(NAME datetime_encode_wire
+        FUNCTION harness_datetime_encode_wire
+        SOURCES ${SQLI_SRC_DIR}/sqli_temporal_codec.c ${SQLI_SRC_DIR}/sqli_temporal.c
+                ${SQLI_CBMC_DIR}/cbmc_temporal_codec.c
+        UNWIND 16 UNWIND_ASSERT)
+    sqli_add_cbmc_test(NAME interval_decode_wire
+        FUNCTION harness_interval_decode_wire
+        SOURCES ${SQLI_SRC_DIR}/sqli_temporal_codec.c ${SQLI_SRC_DIR}/sqli_temporal.c
+                ${SQLI_CBMC_DIR}/cbmc_temporal_codec.c
+        UNWIND 16 UNWIND_ASSERT)
+    sqli_add_cbmc_test(NAME interval_encode_wire
+        FUNCTION harness_interval_encode_wire
+        SOURCES ${SQLI_SRC_DIR}/sqli_temporal_codec.c ${SQLI_SRC_DIR}/sqli_temporal.c
+                ${SQLI_CBMC_DIR}/cbmc_temporal_codec.c
+        UNWIND 16 UNWIND_ASSERT)
+
+    # src/sqli_result.c (sqli_tuple_locate_column)
+    sqli_add_cbmc_test(NAME tuple_locate_column
+        FUNCTION harness_tuple_locate_column
+        SOURCES ${SQLI_SRC_DIR}/sqli_result.c ${SQLI_SRC_DIR}/sqli_decimal_codec.c
+                ${SQLI_SRC_DIR}/sqli_temporal_codec.c ${SQLI_CBMC_DIR}/cbmc_tuple_locate.c
+        EXTRA_FLAGS --unsigned-overflow-check)
+    sqli_add_cbmc_test(NAME tuple_locate_column_nulls
+        FUNCTION harness_tuple_locate_column_nulls
+        SOURCES ${SQLI_SRC_DIR}/sqli_result.c ${SQLI_SRC_DIR}/sqli_decimal_codec.c
+                ${SQLI_SRC_DIR}/sqli_temporal_codec.c ${SQLI_CBMC_DIR}/cbmc_tuple_locate.c)
+
+    # src/sqli_types.c + src/sqli_dispatch.c (sqli_decode_ifx_int8)
+    sqli_add_cbmc_test(NAME decode_ifx_int8
+        FUNCTION harness_decode_ifx_int8
+        SOURCES ${SQLI_SRC_DIR}/sqli_dispatch.c ${SQLI_CBMC_DIR}/cbmc_types_and_int8.c)
+    sqli_add_cbmc_test(NAME legacy_encode_decimal
+        FUNCTION harness_encode_decimal
+        SOURCES ${SQLI_SRC_DIR}/sqli_types.c ${SQLI_CBMC_DIR}/cbmc_types_and_int8.c
+        UNWIND 34 UNWIND_ASSERT)
+    sqli_add_cbmc_test(NAME legacy_decode_decimal
+        FUNCTION harness_decode_decimal
+        SOURCES ${SQLI_SRC_DIR}/sqli_types.c ${SQLI_CBMC_DIR}/cbmc_types_and_int8.c
+        UNWIND 34 UNWIND_ASSERT)
+    sqli_add_cbmc_test(NAME legacy_datetime
+        FUNCTION harness_datetime_legacy
+        SOURCES ${SQLI_SRC_DIR}/sqli_types.c ${SQLI_CBMC_DIR}/cbmc_types_and_int8.c
+        UNWIND 20 UNWIND_ASSERT)
+    sqli_add_cbmc_test(NAME timestamp_to_epoch
+        FUNCTION harness_timestamp_to_epoch
+        SOURCES ${SQLI_SRC_DIR}/sqli_types.c ${SQLI_CBMC_DIR}/cbmc_types_and_int8.c)
+    sqli_add_cbmc_test(NAME timestamp_from_epoch
+        FUNCTION harness_timestamp_from_epoch
+        SOURCES ${SQLI_SRC_DIR}/sqli_types.c ${SQLI_SRC_DIR}/sqli_result_value.c
+                ${SQLI_CBMC_DIR}/cbmc_types_and_int8.c)
+
+    add_custom_target(cbmc
+        COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure -L cbmc -j4
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+        COMMENT "Running CBMC bounded model checking suite"
+    )
 endif()
 
 # ----------------------------------------------------------------

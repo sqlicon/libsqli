@@ -39,6 +39,10 @@ static const ifx_code_entry_t *find_code(int32_t code) {
 }
 
 int ifx_errmsg_get(int32_t code, char *out, size_t outsz) {
+    if (out == NULL || outsz == 0) {
+        return -2;
+    }
+
     const ifx_code_entry_t *e = find_code(code);
     if (!e) {
         return -1;
@@ -73,7 +77,7 @@ int ifx_errmsg_get(int32_t code, char *out, size_t outsz) {
             litlen = 1;
         }
 
-        if (used + litlen >= outsz) {
+        if (litlen >= outsz - used) {
             return -2;
         }
         for (size_t i = 0; i < litlen; ++i) {
@@ -92,7 +96,7 @@ int ifx_errmsg_get(int32_t code, char *out, size_t outsz) {
 
 int sqli_error_message_lookup(int32_t code, char *out, size_t outsz) {
     int rc = ifx_errmsg_get(code, out, outsz);
-    if (rc == -1 && code != 0) {
+    if (rc == -1 && code != 0 && code != INT32_MIN) {
         /* Fall back to sign-flipped code for ISAM codes */
         rc = ifx_errmsg_get(-code, out, outsz);
     }

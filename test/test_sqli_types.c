@@ -2088,3 +2088,47 @@ void test_interval_second_and_fraction_only_strings(void)
         sqli_result_destroy(r);
     }
 }
+
+void test_legacy_decimal_and_epoch_overflow_guards(void)
+{
+    uint8_t buf[32];
+    uint8_t bad_digits[4] = {1, 10, 2, 3};
+    /* Digit > 9 must be rejected instead of triggering UB in negative 10's complement */
+    TEST_ASSERT_EQUAL_UINT(0, sqli_encode_decimal(buf, sizeof(buf), 4, 0, 1, bad_digits));
+
+    /* Malformed BCD nibbles (0xA..0xF) in negative decimal must return -1 cleanly */
+    uint8_t bad_wire[5] = {0x00, 0x03, 0x41, 0xAF, 0x12};
+    uint8_t scale = 0;
+    int neg = 0;
+    uint8_t out_digits[32] = {0};
+    TEST_ASSERT_EQUAL_INT(-1, sqli_decode_decimal(bad_wire, sizeof(bad_wire), 4,
+                                                  &scale, &neg, out_digits));
+    TEST_ASSERT_EQUAL_INT(-1, sqli_decode_decimal(bad_wire, sizeof(bad_wire), 0,
+                                                  &scale, &neg, out_digits));
+    TEST_ASSERT_EQUAL_INT(-1, sqli_decode_decimal(bad_wire, sizeof(bad_wire), 33,
+                                                  &scale, &neg, out_digits));
+
+    /* NULL output pointers in sqli_decode_datetime must be safe */
+    sqli_decode_datetime(bad_wire, sizeof(bad_wire), NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+
+    /* Extreme timestamp/epoch values must not trigger signed overflow UB */
+    sqli_timestamp_t ts = {0};
+    ts.year = INT32_MAX;
+    ts.month = INT32_MAX;
+    ts.day = INT32_MAX;
+    ts.microsecond = INT32_MAX;
+    TEST_ASSERT_EQUAL_INT64(INT64_MAX, sqli_timestamp_to_epoch_ms(&ts));
+
+    ts.year = INT32_MIN;
+    ts.month = INT32_MIN;
+    ts.day = INT32_MIN;
+    ts.microsecond = INT32_MIN;
+    TEST_ASSERT_EQUAL_INT64(INT64_MIN, sqli_timestamp_to_epoch_ms(&ts));
+
+    sqli_timestamp_from_epoch_days(&ts, INT32_MAX);
+    TEST_ASSERT_FALSE(ts.is_null);
+    sqli_timestamp_from_epoch_sec(&ts, INT64_MAX);
+    TEST_ASSERT_FALSE(ts.is_null);
+    sqli_timestamp_from_epoch_ms(&ts, INT64_MIN);
+    TEST_ASSERT_FALSE(ts.is_null);
+}

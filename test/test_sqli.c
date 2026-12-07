@@ -273,4 +273,8 @@ void test_sqli_error_message_lookup_edge_cases(void)
 
     /* Null buffer or 0 size */
     TEST_ASSERT_EQUAL_INT(-2, sqli_error_message_lookup(-206, NULL, 0));
+    TEST_ASSERT_EQUAL_INT(-2, sqli_error_message_lookup(-206, NULL, 32));
+
+    /* INT32_MIN must not trigger signed overflow on sign-flip fallback */
+    TEST_ASSERT_EQUAL_INT(-1, sqli_error_message_lookup(INT32_MIN, buf, sizeof(buf)));
 }
