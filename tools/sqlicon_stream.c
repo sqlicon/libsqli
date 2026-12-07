@@ -12,7 +12,7 @@
 
 static int append_text(char **buf, size_t *len, size_t *cap, const char *src, size_t src_len)
 {
-    if (*len > SIZE_MAX - src_len - 1)
+    if (src_len >= SIZE_MAX || *len > SIZE_MAX - src_len - 1)
         return -1;
     size_t need = *len + src_len + 1;
     if (need > *cap) {

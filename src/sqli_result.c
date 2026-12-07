@@ -6,6 +6,7 @@
 #include "sqli_decimal_codec.h"
 #include "sqli_temporal_codec.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include "sqli_log.h"
 
@@ -846,8 +847,8 @@ bool sqli_result_relative(sqli_result_t *result, int offset)
             return false;
     }
 
-    int target = current_pos + offset;
-    if (target <= 0) {
+    int64_t target64 = (int64_t)current_pos + (int64_t)offset;
+    if (target64 <= 0) {
         result->at_before_first = true;
         result->at_after_last = false;
         result->absolute_row_num = 0;
@@ -857,8 +858,18 @@ bool sqli_result_relative(sqli_result_t *result, int offset)
         result->tuple_len = 0;
         return false;
     }
+    if (target64 > INT_MAX) {
+        result->at_after_last = true;
+        result->at_before_first = false;
+        result->absolute_row_num = 0;
+        result->cursor = -1;
+        result->current_row = -1;
+        result->tuple_buffer = NULL;
+        result->tuple_len = 0;
+        return false;
+    }
 
-    return sqli_result_absolute(result, target);
+    return sqli_result_absolute(result, (int)target64);
 }
 
 bool sqli_result_previous(sqli_result_t *result)

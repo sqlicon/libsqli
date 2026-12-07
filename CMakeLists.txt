@@ -757,6 +757,74 @@ if (SQLI_ENABLE_CBMC)
         SOURCES ${SQLI_SRC_DIR}/sqli_types.c ${SQLI_SRC_DIR}/sqli_result_value.c
                 ${SQLI_CBMC_DIR}/cbmc_types_and_int8.c)
 
+    # src/sqli_wire.c
+    sqli_add_cbmc_test(NAME wire_sl_header_roundtrip
+        FUNCTION harness_wire_sl_header_roundtrip
+        SOURCES ${SQLI_SRC_DIR}/sqli_wire.c ${SQLI_CBMC_DIR}/cbmc_sqli_wire.c)
+    sqli_add_cbmc_test(NAME wire_asc_encode_string
+        FUNCTION harness_wire_asc_encode_string
+        SOURCES ${SQLI_SRC_DIR}/sqli_wire.c ${SQLI_CBMC_DIR}/cbmc_sqli_wire.c
+        UNWIND 20 UNWIND_ASSERT)
+    sqli_add_cbmc_test(NAME wire_pad_even
+        FUNCTION harness_wire_pad_even
+        SOURCES ${SQLI_SRC_DIR}/sqli_wire.c ${SQLI_CBMC_DIR}/cbmc_sqli_wire.c)
+
+    # src/sqli_uri.c
+    sqli_add_cbmc_test(NAME uri_url_decode
+        FUNCTION harness_uri_url_decode
+        SOURCES ${SQLI_CBMC_DIR}/cbmc_sqli_uri.c
+        UNWIND 20 UNWIND_ASSERT)
+    sqli_add_cbmc_test(NAME uri_copy_range
+        FUNCTION harness_uri_copy_range
+        SOURCES ${SQLI_CBMC_DIR}/cbmc_sqli_uri.c
+        UNWIND 20 UNWIND_ASSERT)
+    sqli_add_cbmc_test(NAME uri_parse_components
+        FUNCTION harness_uri_parse_components
+        SOURCES ${SQLI_CBMC_DIR}/cbmc_sqli_uri.c
+        UNWIND 28 UNWIND_ASSERT)
+
+    # src/sqli_prepare.c (estimate_bind_msg_size vs build_bind_msg)
+    sqli_add_cbmc_test(NAME prepare_bind_msg_size
+        FUNCTION harness_prepare_bind_msg_size
+        SOURCES ${SQLI_CBMC_DIR}/cbmc_sqli_prepare_bind.c
+        UNWIND 20 UNWIND_ASSERT)
+
+    # src/sqli_result.c (local scroll navigation state machine)
+    sqli_add_cbmc_test(NAME scroll_navigation
+        FUNCTION harness_scroll_navigation
+        SOURCES ${SQLI_SRC_DIR}/sqli_result.c ${SQLI_CBMC_DIR}/cbmc_sqli_scroll.c
+        UNWIND 5 UNWIND_ASSERT)
+
+    # tools/sqlicon_stream.c
+    sqli_add_cbmc_test(NAME stream_find_terminator
+        FUNCTION harness_stream_find_terminator
+        SOURCES ${SQLI_CBMC_DIR}/cbmc_sqlicon_stream.c
+        UNWIND 24 UNWIND_ASSERT
+        EXTRA_FLAGS -I${SQLI_TOOLS_DIR})
+    sqli_add_cbmc_test(NAME stream_append_text_overflow
+        FUNCTION harness_stream_append_text_overflow
+        SOURCES ${SQLI_CBMC_DIR}/cbmc_sqlicon_stream.c
+        UNWIND 5 UNWIND_ASSERT
+        EXTRA_FLAGS -I${SQLI_TOOLS_DIR})
+
+    # src/sqli_decimal.c & src/sqli_temporal.c (text parsers/formatters)
+    sqli_add_cbmc_test(NAME decimal_parse
+        FUNCTION harness_decimal_parse
+        SOURCES ${SQLI_SRC_DIR}/sqli_decimal.c ${SQLI_CBMC_DIR}/cbmc_decimal_core.c
+        UNWIND 20 UNWIND_ASSERT)
+    sqli_add_cbmc_test(NAME date_parse_and_format
+        FUNCTION harness_date_parse_and_format
+        SOURCES ${SQLI_SRC_DIR}/sqli_temporal.c ${SQLI_CBMC_DIR}/cbmc_temporal_core.c
+        UNWIND 16 UNWIND_ASSERT)
+    sqli_add_cbmc_test(NAME datetime_parse_iso
+        FUNCTION harness_datetime_parse_iso
+        SOURCES ${SQLI_SRC_DIR}/sqli_temporal.c ${SQLI_CBMC_DIR}/cbmc_temporal_core.c
+        UNWIND 24 UNWIND_ASSERT)
+    sqli_add_cbmc_test(NAME interval_parse_and_format
+        FUNCTION harness_interval_parse_and_format
+        SOURCES ${SQLI_SRC_DIR}/sqli_temporal.c ${SQLI_CBMC_DIR}/cbmc_temporal_core.c
+        UNWIND 24 UNWIND_ASSERT)
+
     add_custom_target(cbmc
         COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure -L cbmc -j4
         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
