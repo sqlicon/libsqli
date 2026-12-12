@@ -834,19 +834,18 @@ static sqli_status receive_tuple(int fd, sqli_result_t *r, sqli_conn_t *conn)
         size_t new_cap = (r->rows_arena_cap > 0) ? r->rows_arena_cap : 32768u;
         if (!grow_capacity_doubling(new_cap, needed, &new_cap))
             return SQLI_ALLOC_FAIL;
-        ptrdiff_t first_row_offset = (r->row_count > 0)
-            ? (ptrdiff_t)(r->rows[0] - r->rows_arena)
-            : 0;
-        uint8_t *new_arena = realloc(r->rows_arena, new_cap);
+        uint8_t *new_arena = malloc(new_cap);
         if (new_arena == NULL)
             return SQLI_ALLOC_FAIL;
+        if (r->rows_arena_len != 0)
+            memcpy(new_arena, r->rows_arena, r->rows_arena_len);
+        for (int i = 0; i < r->row_count; ++i) {
+            ptrdiff_t offset = r->rows[i] - r->rows_arena;
+            r->rows[i] = new_arena + offset;
+        }
+        free(r->rows_arena);
         r->rows_arena = new_arena;
         r->rows_arena_cap = new_cap;
-        if (r->row_count > 0) {
-            ptrdiff_t delta = (ptrdiff_t)(r->rows_arena + (size_t)first_row_offset - r->rows[0]);
-            for (int i = 0; i < r->row_count; i++)
-                r->rows[i] += delta;
-        }
     }
 
     uint8_t *row_buf = r->rows_arena + r->rows_arena_len;

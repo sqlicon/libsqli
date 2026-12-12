@@ -215,6 +215,10 @@ void test_dispatch_multi_row_result(void)
 
     sqli_result_t *result = calloc(1, sizeof(*result));
     TEST_ASSERT_NOT_NULL(result);
+    /* Start with room for one row so both subsequent rows force growth. */
+    result->rows_arena_cap = 8;
+    result->rows_arena = malloc(result->rows_arena_cap);
+    TEST_ASSERT_NOT_NULL(result->rows_arena);
     TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_receive_dispatch(read_fd, result, NULL));
     TEST_ASSERT_EQUAL_INT(2, result->column_count);
     TEST_ASSERT_EQUAL_INT(3, result->rows_affected);
