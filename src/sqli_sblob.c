@@ -3,6 +3,7 @@
 #include "libsqli/sqli.h"
 #include "sqli_internal.h"
 #include "sqli_protocol_internal.h"
+#include "sqli_result_internal.h"
 #include "sqli_tcp.h"
 #include "sqli_log.h"
 #include "sqli_endian.h"
@@ -52,7 +53,13 @@ sqli_status sqli_sblob_open_query(sqli_conn_t *conn, const char *open_sql, int *
     return SQLI_OK;
 }
 
-sqli_status sqli_sblob_open(sqli_conn_t *conn, const char *locator_hex, int mode, int *out_lofd)
+static sqli_status sblob_drain_done_payload(sqli_conn_t *conn, int fd, bool *saw_eot)
+{
+    return sqli_conn_drain_done(conn, fd, saw_eot);
+}
+
+static sqli_status sqli_sblob_open_typed(sqli_conn_t *conn, const char *locator_hex,
+                                         int mode, bool is_clob, int *out_lofd)
 {
     if (conn == NULL || locator_hex == NULL || out_lofd == NULL)
         return SQLI_INVALID_STATE;
@@ -71,16 +78,23 @@ sqli_status sqli_sblob_open(sqli_conn_t *conn, const char *locator_hex, int mode
         return SQLI_INVALID_ARGUMENT;
 
     char sql[512];
-    int n = snprintf(sql, sizeof(sql), "SELECT ifx_lo_open('%s'::BLOB, %d) FROM sysmaster:sysdual", locator_hex, mode);
+    int n = snprintf(sql, sizeof(sql),
+                     "SELECT ifx_lo_open('%s'::%s, %d) FROM sysmaster:sysdual",
+                     locator_hex, is_clob ? "CLOB" : "BLOB", mode);
     if (n < 0 || (size_t)n >= sizeof(sql))
         return SQLI_INVALID_STATE;
 
     return sqli_sblob_open_query(conn, sql, out_lofd);
 }
 
+sqli_status sqli_sblob_open(sqli_conn_t *conn, const char *locator_hex, int mode, int *out_lofd)
+{
+    return sqli_sblob_open_typed(conn, locator_hex, mode, false, out_lofd);
+}
+
 sqli_status sqli_sblob_open_clob(sqli_conn_t *conn, const char *locator_hex, int mode, int *out_lofd)
 {
-    return sqli_sblob_open(conn, locator_hex, mode, out_lofd);
+    return sqli_sblob_open_typed(conn, locator_hex, mode, true, out_lofd);
 }
 
 sqli_status sqli_sblob_close(sqli_conn_t *conn, int lofd)
@@ -234,8 +248,8 @@ sqli_status sqli_sblob_write(sqli_conn_t *conn, int lofd, const void *buf, size_
         return SQLI_IO_ERROR;
     }
 
-    /* Stream chunks of at most 32000 bytes */
-    size_t rem = nbytes;
+    /* Stream chunks of at most 32000 bytes (matching header req_len) */
+    size_t rem = (size_t)req_len;
     const uint8_t *cur = (const uint8_t *)buf;
     while (rem > 0) {
         uint16_t chlen = rem > SQLI_SBLOB_BUFSIZE ? SQLI_SBLOB_BUFSIZE : (uint16_t)rem;
@@ -265,9 +279,10 @@ sqli_status sqli_sblob_write(sqli_conn_t *conn, int lofd, const void *buf, size_
     uint16_t resp_op = 0;
     while (1) {
         uint8_t op_buf[2];
-        if (sqli_tcp_read(fd, op_buf, 2) != 2) {
+        sqli_status rrc = sqli_conn_read_exact(conn, fd, op_buf, 2);
+        if (rrc != SQLI_OK) {
             set_error(conn, "failed to read SQ_LODATA write response opcode");
-            return SQLI_IO_ERROR;
+            return rrc;
         }
         resp_op = (uint16_t)((op_buf[0] << 8) | op_buf[1]);
         if (resp_op == SQLI_SQ_EOT)
@@ -291,9 +306,10 @@ sqli_status sqli_sblob_write(sqli_conn_t *conn, int lofd, const void *buf, size_
     }
 
     uint8_t body[6];
-    if (sqli_tcp_read(fd, body, sizeof(body)) != (ssize_t)sizeof(body)) {
+    sqli_status brc = sqli_conn_read_exact(conn, fd, body, sizeof(body));
+    if (brc != SQLI_OK) {
         set_error(conn, "failed to read SQ_LODATA write response body");
-        return SQLI_IO_ERROR;
+        return brc;
     }
 
     uint16_t optype = (uint16_t)((body[0] << 8) | body[1]);
@@ -303,12 +319,15 @@ sqli_status sqli_sblob_write(sqli_conn_t *conn, int lofd, const void *buf, size_
     /* Drain trailing SQ_DONE / SQ_EOT */
     while (1) {
         uint8_t tr_op[2];
-        if (sqli_tcp_read(fd, tr_op, 2) != 2) return SQLI_IO_ERROR;
+        sqli_status trc = sqli_conn_read_exact(conn, fd, tr_op, 2);
+        if (trc != SQLI_OK) return trc;
         uint16_t top = (uint16_t)((tr_op[0] << 8) | tr_op[1]);
         if (top == SQLI_SQ_EOT) break;
         if (top == SQLI_SQ_DONE) {
-            uint8_t done_buf[10];
-            if (sqli_tcp_read(fd, done_buf, 10) != 10) return SQLI_IO_ERROR;
+            bool saw_eot = false;
+            trc = sblob_drain_done_payload(conn, fd, &saw_eot);
+            if (trc != SQLI_OK) return trc;
+            if (saw_eot) break;
         }
     }
 
@@ -320,7 +339,7 @@ sqli_status sqli_sblob_write(sqli_conn_t *conn, int lofd, const void *buf, size_
         return SQLI_ERR;
     }
 
-    *bytes_written = nbytes;
+    *bytes_written = (size_t)req_len;
     clear_error(conn);
     return SQLI_OK;
 }
@@ -336,17 +355,39 @@ sqli_status sqli_result_read_sblob(sqli_result_t *res, size_t col_index,
     if (sqli_result_is_null(res, col_index))
         return SQLI_OK;
 
-    const char *locator = sqli_result_get_string(res, col_index);
-    if (locator == NULL || strlen(locator) == 0)
-        return SQLI_OK;
-
     sqli_conn_t *conn = res->owner_conn;
     if (conn == NULL)
         return SQLI_INVALID_STATE;
 
-    uint8_t col_type = (uint8_t)res->columns[col_index].type;
+    const sqli_column_info *column = NULL;
+    const uint8_t *raw_bytes = NULL;
+    size_t raw_len = 0;
+    sqli_status rc = sqli_result_current_span(res, col_index, &column, &raw_bytes, &raw_len);
+    if (rc != SQLI_OK)
+        return rc;
+
+    char hex_buf[SQLI_SBLOB_LOCATOR_MAX * 2 + 1];
+    const char *locator = NULL;
+    uint8_t col_type = (uint8_t)column->type;
+    if (col_type == SQLI_TYPE_BLOB || col_type == SQLI_TYPE_CLOB) {
+        if (raw_len == 0)
+            return SQLI_OK;
+        if (raw_len > SQLI_SBLOB_LOCATOR_MAX)
+            return SQLI_INVALID_STATE;
+        static const char hex_digits[] = "0123456789abcdef";
+        for (size_t i = 0; i < raw_len; i++) {
+            hex_buf[i * 2]     = hex_digits[raw_bytes[i] >> 4];
+            hex_buf[i * 2 + 1] = hex_digits[raw_bytes[i] & 0x0f];
+        }
+        hex_buf[raw_len * 2] = '\0';
+        locator = hex_buf;
+    } else {
+        locator = sqli_result_get_string(res, col_index);
+        if (locator == NULL || strlen(locator) == 0)
+            return SQLI_OK;
+    }
+
     int lofd = -1;
-    sqli_status rc;
     if (col_type == SQLI_TYPE_CLOB) {
         rc = sqli_sblob_open_clob(conn, locator, SQLI_LO_RDONLY, &lofd);
     } else {
@@ -402,19 +443,28 @@ static void sqli_safe_copy_str(char *dest, size_t dest_cap, const char *src)
     dest[len] = '\0';
 }
 
-static sqli_status get_lo_create_fphandle(sqli_conn_t *conn, int32_t *out_handle,
+static sqli_status get_lo_create_fphandle(sqli_conn_t *conn, sqli_sblob_type type,
+                                         int32_t *out_handle,
                                          char *out_dbname, size_t dbname_cap)
 {
-    if (conn->lo_create_fphandle > 0) {
-        *out_handle = conn->lo_create_fphandle;
+    bool is_clob = (type == SQLI_SBLOB_CLOB);
+    int32_t *cached_handle = is_clob ? &conn->lo_create_clob_fphandle : &conn->lo_create_fphandle;
+    char *cached_dbname = is_clob ? conn->lo_create_clob_dbname : conn->lo_create_dbname;
+    size_t cached_dbname_cap = is_clob ? sizeof(conn->lo_create_clob_dbname)
+                                       : sizeof(conn->lo_create_dbname);
+
+    if (*cached_handle > 0) {
+        *out_handle = *cached_handle;
         if (out_dbname != NULL && dbname_cap > 0) {
-            sqli_safe_copy_str(out_dbname, dbname_cap, conn->lo_create_dbname);
+            sqli_safe_copy_str(out_dbname, dbname_cap, cached_dbname);
         }
         return SQLI_OK;
     }
 
     int fd = conn->socket_fd;
-    const char *sig = "function informix.ifx_lo_create( ifx_lo_spec,integer,blob)";
+    const char *sig = is_clob
+        ? "function informix.ifx_lo_create( ifx_lo_spec,integer,clob)"
+        : "function informix.ifx_lo_create( ifx_lo_spec,integer,blob)";
     size_t sig_len = strlen(sig);
 
     uint8_t req[128];
@@ -440,14 +490,16 @@ static sqli_status get_lo_create_fphandle(sqli_conn_t *conn, int32_t *out_handle
     uint16_t op = 0;
     while (1) {
         uint8_t op_buf[2];
-        if (sqli_tcp_read(fd, op_buf, 2) != 2) {
+        sqli_status rrc = sqli_conn_read_exact(conn, fd, op_buf, 2);
+        if (rrc != SQLI_OK) {
             set_error(conn, "failed to read SQ_GETROUTINE opcode");
-            return SQLI_IO_ERROR;
+            return rrc;
         }
         op = (uint16_t)((op_buf[0] << 8) | op_buf[1]);
         if (op == SQLI_SQ_DBOPEN_FLAGS) {
             uint8_t flags_buf[2];
-            if (sqli_tcp_read(fd, flags_buf, 2) != 2) return SQLI_IO_ERROR;
+            rrc = sqli_conn_read_exact(conn, fd, flags_buf, 2);
+            if (rrc != SQLI_OK) return rrc;
             continue;
         }
         if (op == SQLI_SQ_EOT) {
@@ -455,7 +507,8 @@ static sqli_status get_lo_create_fphandle(sqli_conn_t *conn, int32_t *out_handle
         }
         if (op == SQLI_SQ_XACTSTAT) {
             uint8_t xact_buf[6];
-            if (sqli_tcp_read(fd, xact_buf, 6) != 6) return SQLI_IO_ERROR;
+            rrc = sqli_conn_read_exact(conn, fd, xact_buf, 6);
+            if (rrc != SQLI_OK) return rrc;
             continue;
         }
         break;
@@ -473,17 +526,19 @@ static sqli_status get_lo_create_fphandle(sqli_conn_t *conn, int32_t *out_handle
     }
 
     uint8_t dblen_buf[2];
-    if (sqli_tcp_read(fd, dblen_buf, 2) != 2) {
+    sqli_status rrc = sqli_conn_read_exact(conn, fd, dblen_buf, 2);
+    if (rrc != SQLI_OK) {
         set_error(conn, "failed to read SQ_GETROUTINE dbName length");
-        return SQLI_IO_ERROR;
+        return rrc;
     }
     uint16_t dblen = (uint16_t)((dblen_buf[0] << 8) | dblen_buf[1]);
     char dbname[128] = {0};
     if (dblen > 0) {
         size_t to_read = dblen < sizeof(dbname) - 1 ? dblen : sizeof(dbname) - 1;
-        if (sqli_tcp_read(fd, (uint8_t *)dbname, to_read) != (ssize_t)to_read) {
+        rrc = sqli_conn_read_exact(conn, fd, (uint8_t *)dbname, to_read);
+        if (rrc != SQLI_OK) {
             set_error(conn, "failed to read SQ_GETROUTINE dbName");
-            return SQLI_IO_ERROR;
+            return rrc;
         }
         dbname[to_read] = '\0';
         if (dblen > to_read) {
@@ -491,20 +546,23 @@ static sqli_status get_lo_create_fphandle(sqli_conn_t *conn, int32_t *out_handle
             uint8_t dummy[128];
             while (excess > 0) {
                 size_t d = excess > sizeof(dummy) ? sizeof(dummy) : excess;
-                if (sqli_tcp_read(fd, dummy, d) != (ssize_t)d) return SQLI_IO_ERROR;
+                rrc = sqli_conn_read_exact(conn, fd, dummy, d);
+                if (rrc != SQLI_OK) return rrc;
                 excess -= d;
             }
         }
     }
     if ((2 + dblen) & 1u) {
         uint8_t pad;
-        if (sqli_tcp_read(fd, &pad, 1) != 1) return SQLI_IO_ERROR;
+        rrc = sqli_conn_read_exact(conn, fd, &pad, 1);
+        if (rrc != SQLI_OK) return rrc;
     }
 
     uint8_t hbuf[4];
-    if (sqli_tcp_read(fd, hbuf, 4) != 4) {
+    rrc = sqli_conn_read_exact(conn, fd, hbuf, 4);
+    if (rrc != SQLI_OK) {
         set_error(conn, "failed to read SQ_GETROUTINE handle");
-        return SQLI_IO_ERROR;
+        return rrc;
     }
     int32_t handle = (int32_t)(((uint32_t)hbuf[0] << 24) | ((uint32_t)hbuf[1] << 16) |
                                ((uint32_t)hbuf[2] << 8)  | (uint32_t)hbuf[3]);
@@ -512,12 +570,15 @@ static sqli_status get_lo_create_fphandle(sqli_conn_t *conn, int32_t *out_handle
     /* Drain trailing messages until SQ_EOT */
     while (1) {
         uint8_t tr_op[2];
-        if (sqli_tcp_read(fd, tr_op, 2) != 2) return SQLI_IO_ERROR;
+        rrc = sqli_conn_read_exact(conn, fd, tr_op, 2);
+        if (rrc != SQLI_OK) return rrc;
         uint16_t top = (uint16_t)((tr_op[0] << 8) | tr_op[1]);
         if (top == SQLI_SQ_EOT) break;
         if (top == SQLI_SQ_DONE) {
-            uint8_t done_buf[10];
-            if (sqli_tcp_read(fd, done_buf, 10) != 10) return SQLI_IO_ERROR;
+            bool saw_eot = false;
+            rrc = sblob_drain_done_payload(conn, fd, &saw_eot);
+            if (rrc != SQLI_OK) return rrc;
+            if (saw_eot) break;
         }
     }
 
@@ -526,8 +587,8 @@ static sqli_status get_lo_create_fphandle(sqli_conn_t *conn, int32_t *out_handle
         return SQLI_ERR;
     }
 
-    conn->lo_create_fphandle = handle;
-    sqli_safe_copy_str(conn->lo_create_dbname, sizeof(conn->lo_create_dbname), dbname);
+    *cached_handle = handle;
+    sqli_safe_copy_str(cached_dbname, cached_dbname_cap, dbname);
 
     *out_handle = handle;
     if (out_dbname != NULL && dbname_cap > 0) {
@@ -579,7 +640,7 @@ static sqli_status sblob_create_into(sqli_conn_t *conn, sqli_sblob_type type,
 
     int32_t fp_handle = 0;
     char dbname[128] = {0};
-    sqli_status rc = get_lo_create_fphandle(conn, &fp_handle, dbname, sizeof(dbname));
+    sqli_status rc = get_lo_create_fphandle(conn, type, &fp_handle, dbname, sizeof(dbname));
     if (rc != SQLI_OK)
         return rc;
 
@@ -710,12 +771,12 @@ static sqli_status sblob_create_into(sqli_conn_t *conn, sqli_sblob_type type,
         return SQLI_IO_ERROR;
     }
 
-    /* Param 3: blob (type 44, 72 zero bytes) */
+    /* Param 3: blob/clob (type 44, 72 zero bytes) */
     uint8_t p3_buf[32];
     pos = 0;
     p3_buf[pos++] = 0; p3_buf[pos++] = 44; /* type 44 */
     p3_buf[pos++] = 0; p3_buf[pos++] = 0;  /* owner len 0 */
-    const char *blob_tname = "blob";
+    const char *blob_tname = (type == SQLI_SBLOB_CLOB) ? "clob" : "blob";
     uint16_t blob_tnlen = (uint16_t)strlen(blob_tname);
     p3_buf[pos++] = (uint8_t)((blob_tnlen >> 8) & 0xFF);
     p3_buf[pos++] = (uint8_t)(blob_tnlen & 0xFF);
@@ -746,9 +807,10 @@ static sqli_status sblob_create_into(sqli_conn_t *conn, sqli_sblob_type type,
     uint16_t op = 0;
     while (1) {
         uint8_t op_buf[2];
-        if (sqli_tcp_read(fd, op_buf, 2) != 2) {
+        rc = sqli_conn_read_exact(conn, fd, op_buf, 2);
+        if (rc != SQLI_OK) {
             set_error(conn, "failed to read SQ_EXFPROUTINE response opcode");
-            return SQLI_IO_ERROR;
+            return rc;
         }
         op = (uint16_t)((op_buf[0] << 8) | op_buf[1]);
         if (op == SQLI_SQ_EOT)
@@ -770,9 +832,10 @@ static sqli_status sblob_create_into(sqli_conn_t *conn, sqli_sblob_type type,
     }
 
     uint8_t np_buf[2];
-    if (sqli_tcp_read(fd, np_buf, 2) != 2) {
+    rc = sqli_conn_read_exact(conn, fd, np_buf, 2);
+    if (rc != SQLI_OK) {
         set_error(conn, "failed to read output param count");
-        return SQLI_IO_ERROR;
+        return rc;
     }
     uint16_t num_params = (uint16_t)((np_buf[0] << 8) | np_buf[1]);
 
@@ -783,43 +846,57 @@ static sqli_status sblob_create_into(sqli_conn_t *conn, sqli_sblob_type type,
 
     for (uint16_t i = 0; i < num_params; i++) {
         uint8_t tp_buf[2];
-        if (sqli_tcp_read(fd, tp_buf, 2) != 2) return SQLI_IO_ERROR;
+        rc = sqli_conn_read_exact(conn, fd, tp_buf, 2);
+        if (rc != SQLI_OK) return rc;
         uint16_t raw_type = (uint16_t)((tp_buf[0] << 8) | tp_buf[1]);
         uint16_t sqltype = raw_type & 0xFF;
         bool is_distinct = (raw_type & 2048) != 0;
 
         if ((sqltype >= 18 && sqltype != 52 && sqltype != 53) || is_distinct) {
             uint8_t olen_buf[2];
-            if (sqli_tcp_read(fd, olen_buf, 2) != 2) return SQLI_IO_ERROR;
+            rc = sqli_conn_read_exact(conn, fd, olen_buf, 2);
+            if (rc != SQLI_OK) return rc;
             uint16_t olen = (uint16_t)((olen_buf[0] << 8) | olen_buf[1]);
             if (olen > 0) {
                 uint8_t dump[128];
                 size_t left = olen; /* olen itself is needed for the padding below */
                 while (left > 0) {
                     size_t d = left > sizeof(dump) ? sizeof(dump) : left;
-                    if (sqli_tcp_read(fd, dump, d) != (ssize_t)d) return SQLI_IO_ERROR;
+                    rc = sqli_conn_read_exact(conn, fd, dump, d);
+                    if (rc != SQLI_OK) return rc;
                     left -= d;
                 }
             }
-            if ((2 + olen) & 1u) { uint8_t pad; if (sqli_tcp_read(fd, &pad, 1) != 1) return SQLI_IO_ERROR; }
+            if ((2 + olen) & 1u) {
+                uint8_t pad;
+                rc = sqli_conn_read_exact(conn, fd, &pad, 1);
+                if (rc != SQLI_OK) return rc;
+            }
 
             uint8_t nlen_buf[2];
-            if (sqli_tcp_read(fd, nlen_buf, 2) != 2) return SQLI_IO_ERROR;
+            rc = sqli_conn_read_exact(conn, fd, nlen_buf, 2);
+            if (rc != SQLI_OK) return rc;
             uint16_t nlen = (uint16_t)((nlen_buf[0] << 8) | nlen_buf[1]);
             if (nlen > 0) {
                 uint8_t dump[128];
                 size_t left = nlen; /* nlen itself is needed for the padding below */
                 while (left > 0) {
                     size_t d = left > sizeof(dump) ? sizeof(dump) : left;
-                    if (sqli_tcp_read(fd, dump, d) != (ssize_t)d) return SQLI_IO_ERROR;
+                    rc = sqli_conn_read_exact(conn, fd, dump, d);
+                    if (rc != SQLI_OK) return rc;
                     left -= d;
                 }
             }
-            if ((2 + nlen) & 1u) { uint8_t pad; if (sqli_tcp_read(fd, &pad, 1) != 1) return SQLI_IO_ERROR; }
+            if ((2 + nlen) & 1u) {
+                uint8_t pad;
+                rc = sqli_conn_read_exact(conn, fd, &pad, 1);
+                if (rc != SQLI_OK) return rc;
+            }
         }
 
         uint8_t ind_prec[4];
-        if (sqli_tcp_read(fd, ind_prec, 4) != 4) return SQLI_IO_ERROR;
+        rc = sqli_conn_read_exact(conn, fd, ind_prec, 4);
+        if (rc != SQLI_OK) return rc;
         int16_t ind = (int16_t)((ind_prec[0] << 8) | ind_prec[1]);
 
         if (ind == -1) {
@@ -828,7 +905,8 @@ static sqli_status sblob_create_into(sqli_conn_t *conn, sqli_sblob_type type,
 
         if (sqltype == 40 || sqltype == 41 || sqltype == 44) {
             uint8_t udlen_buf[4];
-            if (sqli_tcp_read(fd, udlen_buf, 4) != 4) return SQLI_IO_ERROR;
+            rc = sqli_conn_read_exact(conn, fd, udlen_buf, 4);
+            if (rc != SQLI_OK) return rc;
             uint32_t udlen = ((uint32_t)udlen_buf[0] << 24) | ((uint32_t)udlen_buf[1] << 16) |
                              ((uint32_t)udlen_buf[2] << 8)  | (uint32_t)udlen_buf[3];
 
@@ -839,11 +917,13 @@ static sqli_status sblob_create_into(sqli_conn_t *conn, sqli_sblob_type type,
                     size_t rem = udlen;
                     while (rem > 0) {
                         size_t d = rem > sizeof(dump) ? sizeof(dump) : rem;
-                        if (sqli_tcp_read(fd, dump, d) != (ssize_t)d) return SQLI_IO_ERROR;
+                        rc = sqli_conn_read_exact(conn, fd, dump, d);
+                        if (rc != SQLI_OK) return rc;
                         rem -= d;
                     }
                 } else {
-                    if (sqli_tcp_read(fd, created_loc, udlen) != (ssize_t)udlen) return SQLI_IO_ERROR;
+                    rc = sqli_conn_read_exact(conn, fd, created_loc, udlen);
+                    if (rc != SQLI_OK) return rc;
                     created_loc_len = udlen;
                 }
             } else {
@@ -851,17 +931,20 @@ static sqli_status sblob_create_into(sqli_conn_t *conn, sqli_sblob_type type,
                 size_t rem = udlen;
                 while (rem > 0) {
                     size_t d = rem > sizeof(dump) ? sizeof(dump) : rem;
-                    if (sqli_tcp_read(fd, dump, d) != (ssize_t)d) return SQLI_IO_ERROR;
+                    rc = sqli_conn_read_exact(conn, fd, dump, d);
+                    if (rc != SQLI_OK) return rc;
                     rem -= d;
                 }
             }
             if (udlen & 1u) {
                 uint8_t pad;
-                if (sqli_tcp_read(fd, &pad, 1) != 1) return SQLI_IO_ERROR;
+                rc = sqli_conn_read_exact(conn, fd, &pad, 1);
+                if (rc != SQLI_OK) return rc;
             }
         } else if (sqltype == 2 || sqltype == 6) {
             uint8_t ibuf[4];
-            if (sqli_tcp_read(fd, ibuf, 4) != 4) return SQLI_IO_ERROR;
+            rc = sqli_conn_read_exact(conn, fd, ibuf, 4);
+            if (rc != SQLI_OK) return rc;
             int32_t val = (int32_t)(((uint32_t)ibuf[0] << 24) | ((uint32_t)ibuf[1] << 16) |
                                     ((uint32_t)ibuf[2] << 8)  | (uint32_t)ibuf[3]);
             if (i == 1)
@@ -875,12 +958,15 @@ static sqli_status sblob_create_into(sqli_conn_t *conn, sqli_sblob_type type,
     /* Drain trailing SQ_DONE / SQ_EOT */
     while (1) {
         uint8_t tr_op[2];
-        if (sqli_tcp_read(fd, tr_op, 2) != 2) return SQLI_IO_ERROR;
+        rc = sqli_conn_read_exact(conn, fd, tr_op, 2);
+        if (rc != SQLI_OK) return rc;
         uint16_t top = (uint16_t)((tr_op[0] << 8) | tr_op[1]);
         if (top == SQLI_SQ_EOT) break;
         if (top == SQLI_SQ_DONE) {
-            uint8_t done_buf[10];
-            if (sqli_tcp_read(fd, done_buf, 10) != 10) return SQLI_IO_ERROR;
+            bool saw_eot = false;
+            rc = sblob_drain_done_payload(conn, fd, &saw_eot);
+            if (rc != SQLI_OK) return rc;
+            if (saw_eot) break;
         }
     }
 
@@ -1050,7 +1136,8 @@ sqli_status sqli_sblob_release(sqli_conn_t *conn, sqli_sblob_t *lob)
 
     char sql[512];
     int n = snprintf(sql, sizeof(sql),
-                     "SELECT ifx_lo_release('%s'::BLOB) FROM sysmaster:sysdual", hex);
+                     "SELECT ifx_lo_release('%s'::%s) FROM sysmaster:sysdual",
+                     hex, lob->type == SQLI_SBLOB_CLOB ? "CLOB" : "BLOB");
     if (n < 0 || (size_t)n >= sizeof(sql)) {
         set_error(conn, "failed to format ifx_lo_release SQL");
         return SQLI_INVALID_STATE;

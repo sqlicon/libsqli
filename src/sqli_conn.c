@@ -328,6 +328,8 @@ sqli_status sqli_create(sqli_conn_t **conn)
     c->fetch_buf_size = 4194304u;
     c->lo_create_fphandle = -1;
     c->lo_create_dbname[0] = '\0';
+    c->lo_create_clob_fphandle = -1;
+    c->lo_create_clob_dbname[0] = '\0';
     sqli_charset_decoder_init(&c->decode_cs);
     c->decode_cs_ready = false;
     c->decode_locale_checked = false;
@@ -426,6 +428,8 @@ sqli_status sqli_conn_discard(sqli_conn_t *conn)
     conn->write_buf_len = 0;
     conn->lo_create_fphandle = -1;
     conn->lo_create_dbname[0] = '\0';
+    conn->lo_create_clob_fphandle = -1;
+    conn->lo_create_clob_dbname[0] = '\0';
     /* No rollback claim or transaction epoch change after transport loss. */
     return status;
 }

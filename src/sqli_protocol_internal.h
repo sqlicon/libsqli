@@ -4,6 +4,8 @@
 #include "sqli_internal.h"
 
 bool sqli_protocol_has_buffered_data(sqli_conn_t *conn, int fd);
+sqli_status sqli_conn_read_exact(sqli_conn_t *conn, int fd, uint8_t *buf, size_t count);
+sqli_status sqli_conn_drain_done(sqli_conn_t *conn, int fd, bool *saw_eot);
 sqli_status sqli_send_stmt_close_cursor(sqli_conn_t *conn, int stmt_id);
 void sqli_stmt_close_release(sqli_conn_t *conn, int stmt_id);
 int64_t sqli_decode_ifx_int8(const uint8_t *buf, bool *is_null);

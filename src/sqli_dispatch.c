@@ -183,6 +183,11 @@ static sqli_status read_exact(sqli_conn_t *conn, int fd, uint8_t *buf, size_t co
     return SQLI_OK;
 }
 
+sqli_status sqli_conn_read_exact(sqli_conn_t *conn, int fd, uint8_t *buf, size_t count)
+{
+    return read_exact(conn, fd, buf, count);
+}
+
 static ssize_t buffered_peek_byte(sqli_conn_t *conn, int fd, uint8_t *out)
 {
     if (conn == NULL || out == NULL)
@@ -218,7 +223,8 @@ static ssize_t sqli_peek_bytes(sqli_conn_t *conn, int fd, uint8_t *buf, size_t c
         }
         if (avail > 0) {
             memcpy(buf, conn->read_buf + conn->read_buf_pos, avail);
-            return (ssize_t)avail;
+            ssize_t extra = sqli_tcp_peek(fd, buf + avail, count - avail);
+            return (ssize_t)avail + (extra > 0 ? extra : 0);
         }
     }
 
@@ -504,8 +510,9 @@ sqli_status sqli_fetchblob_materialize(sqli_result_t *result, size_t col_index,
             continue;
         }
         if (opcode == SQLI_SQ_DONE) {
-            rc = drain_bytes(conn, fd, 22);
-            if (rc != SQLI_OK)
+            bool saw_eot = false;
+            rc = sqli_conn_drain_done(conn, fd, &saw_eot);
+            if (rc != SQLI_OK || saw_eot)
                 break;
             continue;
         }
@@ -1021,6 +1028,18 @@ static sqli_status receive_done(int fd, sqli_result_t *r, sqli_conn_t *conn)
     return SQLI_OK;
 }
 
+sqli_status sqli_conn_drain_done(sqli_conn_t *conn, int fd, bool *saw_eot)
+{
+    sqli_result_t done_res;
+    memset(&done_res, 0, sizeof(done_res));
+    done_res.owner_conn = conn;
+    sqli_status rc = receive_done(fd, &done_res, conn);
+    if (saw_eot != NULL)
+        *saw_eot = done_res.saw_eot;
+    sqli_result_cleanup(&done_res);
+    return rc;
+}
+
 sqli_status sqli_receive_lob_read(sqli_conn_t *conn, uint8_t *out, size_t capacity,
                                   size_t *bytes_read)
 {
@@ -1045,25 +1064,33 @@ sqli_status sqli_receive_lob_read(sqli_conn_t *conn, uint8_t *out, size_t capaci
     if (rc != SQLI_OK) return rc;
     if (operation > 1)
         return SQLI_PROTO_ERROR;
-    size_t expected = size > INT32_MAX ? 0 : size;
-    if (expected > capacity)
-        expected = capacity;
-    size_t count = 0;
-    while (count < expected) {
+    size_t wire_expected = size > INT32_MAX ? 0 : (size_t)size;
+    size_t wire_read = 0;
+    size_t copied = 0;
+    while (wire_read < wire_expected) {
         uint16_t chunk;
         rc = read_be16(conn, fd, &chunk);
         if (rc != SQLI_OK) return rc;
         if (chunk == 0 || chunk == UINT16_MAX)
             break;
-        if (chunk > expected - count)
+        if (chunk > wire_expected - wire_read)
             return SQLI_PROTO_ERROR;
-        rc = read_exact(conn, fd, out + count, chunk);
-        if (rc != SQLI_OK) return rc;
+        size_t space = (copied < capacity) ? (capacity - copied) : 0;
+        size_t take = (chunk < space) ? chunk : space;
+        if (take > 0) {
+            rc = read_exact(conn, fd, out + copied, take);
+            if (rc != SQLI_OK) return rc;
+            copied += take;
+        }
+        if (chunk > take) {
+            rc = drain_bytes(conn, fd, chunk - take);
+            if (rc != SQLI_OK) return rc;
+        }
         if (chunk % 2 != 0) {
             rc = drain_bytes(conn, fd, 1);
             if (rc != SQLI_OK) return rc;
         }
-        count += chunk;
+        wire_read += chunk;
     }
 
     rc = read_be16(conn, fd, &opcode);
@@ -1084,7 +1111,7 @@ sqli_status sqli_receive_lob_read(sqli_conn_t *conn, uint8_t *out, size_t capaci
     }
     if (!trailer.saw_eot && opcode != SQLI_SQ_EOT)
         return SQLI_PROTO_ERROR;
-    *bytes_read = count;
+    *bytes_read = copied;
     return SQLI_OK;
 }
 
@@ -1253,15 +1280,11 @@ sqli_status sqli_receive_error(sqli_conn_t *conn, int fd, sqli_result_t *r)
      * Drain trailing SQ_EOT if present so the socket remains clean
      * and synchronized for subsequent queries on this connection. */
     uint8_t peek_bytes[2] = {0};
-    ssize_t peek_n = 0;
-    if (conn != NULL && conn->read_buf != NULL && conn->read_buf_len >= conn->read_buf_pos + 2) {
-        peek_bytes[0] = conn->read_buf[conn->read_buf_pos];
-        peek_bytes[1] = conn->read_buf[conn->read_buf_pos + 1];
-        peek_n = 2;
-    } else {
+    ssize_t peek_n = sqli_peek_bytes(conn, fd, peek_bytes, 2);
+    if (peek_n < 2) {
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
         (void)poll(&pfd, 1, 50);
-        peek_n = sqli_tcp_peek(fd, peek_bytes, 2);
+        peek_n = sqli_peek_bytes(conn, fd, peek_bytes, 2);
     }
     if (peek_n >= 2 && peek_bytes[0] == 0 && peek_bytes[1] == SQLI_SQ_EOT) {
         uint16_t eot_op = 0;
@@ -1302,7 +1325,7 @@ static sqli_status drain_sq_info(sqli_conn_t *conn, int fd)
 static sqli_status receive_command(sqli_conn_t *conn, int fd)
 {
     uint8_t peek[2];
-    ssize_t n = sqli_tcp_peek(fd, peek, sizeof(peek));
+    ssize_t n = sqli_peek_bytes(conn, fd, peek, sizeof(peek));
     if (n == (ssize_t)sizeof(peek)) {
         uint16_t next = (uint16_t)((peek[0] << 8) | peek[1]);
         if (sqli_is_likely_opcode(next))
@@ -1492,7 +1515,9 @@ sqli_status sqli_receive_dispatch(int fd, sqli_result_t *result, sqli_conn_t *co
             uint16_t name_len;
             rc = read_be16(conn, fd, &name_len);
             if (rc != SQLI_OK) goto out;
-            drain_bytes(conn, fd, (size_t)(name_len + 2));
+            size_t padded_name = (size_t)name_len + ((name_len % 2 != 0) ? 1u : 0u);
+            rc = drain_bytes(conn, fd, padded_name + 2u);
+            if (rc != SQLI_OK) goto out;
             /* Drain trailing SQ_EOT */
             uint16_t eot_op;
             rc = read_be16(conn, fd, &eot_op);
@@ -1536,7 +1561,7 @@ sqli_status sqli_receive_dispatch(int fd, sqli_result_t *result, sqli_conn_t *co
       default:
         {
             uint8_t peek[8];
-            ssize_t n = sqli_tcp_peek(fd, peek, sizeof(peek));
+            ssize_t n = sqli_peek_bytes(conn, fd, peek, sizeof(peek));
             char hex[3 * sizeof(peek) + 1];
             size_t p = 0;
             for (ssize_t i = 0; i < n && i < (ssize_t)sizeof(peek); i++) {

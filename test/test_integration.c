@@ -2673,20 +2673,24 @@ static void *mock_server_pam_dialog(void *arg)
     if (recv(fd, request, sizeof(ack), MSG_WAITALL) != (ssize_t)sizeof(ack) ||
         memcmp(request, ack, sizeof(ack)) != 0)
         goto out;
-    const uint8_t info[] = {0, SQLI_SQ_CHALLENGE, 0, 3, 0, 1, 0, 1, 'i', 0};
+    const uint8_t info[] = {0, SQLI_SQ_CHALLENGE, 0, 3, 0, 1, 'i', 0, 0, SQLI_SQ_EOT};
     if (send(fd, info, sizeof(info), MSG_NOSIGNAL) != (ssize_t)sizeof(info))
         goto out;
     if (recv(fd, request, sizeof(ack), MSG_WAITALL) != (ssize_t)sizeof(ack) ||
         memcmp(request, ack, sizeof(ack)) != 0)
         goto out;
-    const uint8_t challenge[] = {0, SQLI_SQ_CHALLENGE, 0, 1, 0, 1, 0, 0};
+    const uint8_t challenge[] = {0, SQLI_SQ_CHALLENGE, 0, 1, 0, 9,
+                                 'P', 'a', 's', 's', 'w', 'o', 'r', 'd', ':', 0,
+                                 0, SQLI_SQ_EOT};
     if (send(fd, challenge, sizeof(challenge), MSG_NOSIGNAL) != (ssize_t)sizeof(challenge))
         goto out;
-    enum { password_length = 255, response_length = 4 + password_length + 1 };
+    enum { password_length = 255, response_length = 4 + password_length + 1 + 2 };
     if (recv(fd, request, response_length, MSG_WAITALL) != response_length)
         goto out;
     if (request[0] != 0 || request[1] != SQLI_SQ_RESPONSE ||
-        request[2] != 0 || request[3] != password_length || request[response_length - 1] != 0)
+        request[2] != 0 || request[3] != password_length ||
+        request[4 + password_length] != 0 ||
+        request[response_length - 2] != 0 || request[response_length - 1] != SQLI_SQ_EOT)
         goto out;
     for (size_t i = 0; i < password_length; i++) {
         if (request[4 + i] != 'p')
@@ -2723,4 +2727,40 @@ void test_pam_dialog_preserves_password(void)
     mock_srv_ctx_destroy(&ctx.server);
     TEST_ASSERT_TRUE(ctx.dialog_ok);
     TEST_ASSERT_EQUAL_INT(SQLI_AUTH_FAIL, rc);
+}
+
+static void *mock_server_conacc_pdu_underflow(void *arg)
+{
+    mock_srv_ctx *ctx = (mock_srv_ctx *)arg;
+    int fd = accept(ctx->listener_fd, NULL, NULL);
+    if (fd < 0)
+        return NULL;
+    set_server_socket_timeout(fd);
+    uint8_t request[2048];
+    if (mock_read(fd, request, sizeof(request)) > 0) {
+        /* Malformed CONACC SL header with pdu_len = 4 (< SQLI_SL_HEADER_SIZE = 6) */
+        const uint8_t bad_conacc[6] = {0x00, 0x04, 0x00, 0x00, 0x00, SQLI_SLTYPE_CONACC};
+        (void)send(fd, bad_conacc, sizeof(bad_conacc), MSG_NOSIGNAL);
+    }
+    close(fd);
+    return NULL;
+}
+
+void test_connect_conacc_pdu_underflow_rejected(void)
+{
+    mock_srv_ctx srv;
+    mock_srv_ctx_init(&srv);
+    require_test_listener_or_skip(&srv);
+    pthread_t thread;
+    TEST_ASSERT_EQUAL_INT(0, pthread_create(&thread, NULL, mock_server_conacc_pdu_underflow, &srv));
+    sqli_connect_params params = {0};
+    fill_connect_params(&srv, &params);
+    sqli_conn_t *conn = NULL;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_create(&conn));
+    sqli_status rc = sqli_connect(conn, &params);
+    sqli_destroy(conn);
+    TEST_ASSERT_EQUAL_INT(0, pthread_join(thread, NULL));
+    close(srv.listener_fd);
+    mock_srv_ctx_destroy(&srv);
+    TEST_ASSERT_EQUAL_INT(SQLI_PROTO_ERROR, rc);
 }

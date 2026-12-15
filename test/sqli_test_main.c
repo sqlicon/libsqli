@@ -114,6 +114,12 @@ void test_sblob_open_rejects_invalid_locator_hex(void);
 void test_sblob_read_handles_negative_one_size(void);
 void test_result_get_bytes_rejects_smart_lob_without_fetchblob(void);
 void test_collection_column_preserves_following_int_column(void);
+void test_sblob_write_uses_read_buf_and_drains_14b_done(void);
+void test_fetchblob_materialize_drains_14b_done_without_long_row_id(void);
+void test_receive_lob_read_drains_excess_bytes_beyond_capacity(void);
+void test_receive_error_one_byte_buffered_peeks_eot(void);
+void test_dispatch_dbopen_echo_odd_length_drains_padding(void);
+void test_connect_conacc_pdu_underflow_rejected(void);
 #endif
 
 /* Phase 4 tests */
@@ -572,6 +578,12 @@ int main(void)
     RUN_TEST(test_sblob_read_handles_negative_one_size);
     RUN_TEST(test_result_get_bytes_rejects_smart_lob_without_fetchblob);
     RUN_TEST(test_collection_column_preserves_following_int_column);
+    RUN_TEST(test_sblob_write_uses_read_buf_and_drains_14b_done);
+    RUN_TEST(test_fetchblob_materialize_drains_14b_done_without_long_row_id);
+    RUN_TEST(test_receive_lob_read_drains_excess_bytes_beyond_capacity);
+    RUN_TEST(test_receive_error_one_byte_buffered_peeks_eot);
+    RUN_TEST(test_dispatch_dbopen_echo_odd_length_drains_padding);
+    RUN_TEST(test_connect_conacc_pdu_underflow_rejected);
     }
 #endif
 

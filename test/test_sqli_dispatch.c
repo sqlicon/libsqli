@@ -11,6 +11,7 @@
 #include "libsqli/sqli.h"
 #include "libsqli/sqli_sblob.h"
 #include "sqli_internal.h"
+#include "sqli_protocol_internal.h"
 #include "sqli_tcp.h"
 
 #include <sys/socket.h>
@@ -2439,4 +2440,241 @@ void test_collection_column_preserves_following_int_column(void)
     result.rows = NULL;
     result.row_lens = NULL;
     sqli_result_cleanup(&result);
+}
+
+void test_sblob_write_uses_read_buf_and_drains_14b_done(void)
+{
+    int read_fd = -1, write_fd = -1;
+    if (create_socket_pair(&read_fd, &write_fd) != 0)
+        TEST_IGNORE_MESSAGE("socketpair unavailable for dispatch test");
+
+    sqli_conn_t *conn = NULL;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_create(&conn));
+    conn->socket_fd = read_fd;
+    conn->state = SQLI_CONN_READY;
+    conn->caps.long_row_id = false;
+
+    /* Pre-populate conn->read_buf with the first 2 bytes of SQ_LODATA (0x0061)
+     * to verify sqli_sblob_write() reads through read_buf rather than raw fd. */
+    conn->read_buf[0] = 0x00;
+    conn->read_buf[1] = 0x61; /* SQ_LODATA = 97 */
+    conn->read_buf_pos = 0;
+    conn->read_buf_len = 2;
+
+    /* Remaining response on wire:
+     * optype=2(2B), resp_size=0(4B), SQ_DONE(2B) + 14B payload, SQ_EOT(2B), sentinel 0x5A */
+    uint8_t wire[6 + 2 + 14 + 2 + 1];
+    memset(wire, 0, sizeof(wire));
+    wire[0] = 0x00; wire[1] = 0x02; /* optype = 2 */
+    /* resp_size = 0 (indices 2..5) */
+    wire[6] = 0x00; wire[7] = SQLI_SQ_DONE;
+    /* 14 bytes of SQ_DONE payload (indices 8..21) */
+    wire[22] = 0x00; wire[23] = SQLI_SQ_EOT;
+    wire[24] = 0x5A; /* sentinel */
+    TEST_ASSERT_EQUAL_INT((ssize_t)sizeof(wire), send(write_fd, wire, sizeof(wire), 0));
+
+    const uint8_t payload[5] = {'h', 'e', 'l', 'l', 'o'};
+    size_t written = 0;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_sblob_write(conn, 1, payload, sizeof(payload), &written));
+    TEST_ASSERT_EQUAL_UINT(sizeof(payload), written);
+
+    /* Next byte read through buffered reader must be the sentinel 0x5A */
+    uint8_t next_byte = 0;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_conn_read_exact(conn, read_fd, &next_byte, 1));
+    TEST_ASSERT_EQUAL_UINT8(0x5A, next_byte);
+
+    conn->socket_fd = -1;
+    sqli_destroy(conn);
+    close(read_fd);
+    close(write_fd);
+}
+
+void test_fetchblob_materialize_drains_14b_done_without_long_row_id(void)
+{
+    int read_fd = -1, write_fd = -1;
+    if (create_socket_pair(&read_fd, &write_fd) != 0)
+        TEST_IGNORE_MESSAGE("socketpair unavailable for dispatch test");
+
+    sqli_conn_t *conn = NULL;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_create(&conn));
+    conn->socket_fd = read_fd;
+    conn->state = SQLI_CONN_READY;
+    conn->caps.long_row_id = false;
+
+    /* 56-byte legacy BYTE descriptor (non-null, size=4) */
+    uint8_t desc[56];
+    memset(desc, 0, sizeof(desc));
+    desc[11] = 4; /* size = 4 */
+    uint8_t *rows[] = {desc};
+    size_t lens[] = {sizeof(desc)};
+
+    sqli_result_t result;
+    memset(&result, 0, sizeof(result));
+    result.owner_conn = conn;
+    result.rows = rows;
+    result.row_lens = lens;
+    result.row_count = 1;
+    result.column_count = 1;
+    result.columns = calloc(1, sizeof(*result.columns));
+    TEST_ASSERT_NOT_NULL(result.columns);
+    result.columns[0].type = SQLI_TYPE_BYTE;
+    result.cursor = -1;
+    result.current_row = -1;
+    result.at_before_first = true;
+    TEST_ASSERT_TRUE(sqli_result_next(&result));
+
+    /* Server reply: SQ_BLOB(2B) + chunk_len(2B=4) + "ABCD"
+     * + SQ_DONE(2B) + 14B payload + SQ_EOT(2B) + sentinel 0x5A */
+    uint8_t reply[2 + 2 + 4 + 2 + 14 + 2 + 1];
+    memset(reply, 0, sizeof(reply));
+    size_t p = 0;
+    reply[p++] = 0; reply[p++] = SQLI_SQ_BLOB;
+    reply[p++] = 0; reply[p++] = 4; /* chunk len */
+    reply[p++] = 'A'; reply[p++] = 'B'; reply[p++] = 'C'; reply[p++] = 'D';
+    reply[p++] = 0; reply[p++] = SQLI_SQ_DONE;
+    p += 14; /* 14-byte SQ_DONE payload for !long_row_id */
+    reply[p++] = 0; reply[p++] = SQLI_SQ_EOT;
+    reply[p++] = 0x5A;
+    TEST_ASSERT_EQUAL_INT((ssize_t)p, send(write_fd, reply, p, 0));
+
+    uint8_t *blob = NULL;
+    size_t blob_len = 0;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_fetchblob_materialize(&result, 0, &blob, &blob_len));
+    TEST_ASSERT_EQUAL_UINT(4, blob_len);
+    TEST_ASSERT_EQUAL_MEMORY("ABCD", blob, 4);
+    free(blob);
+
+    uint8_t sentinel = 0;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_conn_read_exact(conn, read_fd, &sentinel, 1));
+    TEST_ASSERT_EQUAL_UINT8(0x5A, sentinel);
+
+    result.rows = NULL;
+    result.row_lens = NULL;
+    sqli_result_cleanup(&result);
+    conn->socket_fd = -1;
+    sqli_destroy(conn);
+    close(read_fd);
+    close(write_fd);
+}
+
+void test_receive_lob_read_drains_excess_bytes_beyond_capacity(void)
+{
+    int read_fd = -1, write_fd = -1;
+    if (create_socket_pair(&read_fd, &write_fd) != 0)
+        TEST_IGNORE_MESSAGE("socketpair unavailable for dispatch test");
+
+    sqli_conn_t *conn = NULL;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_create(&conn));
+    conn->socket_fd = read_fd;
+    conn->state = SQLI_CONN_READY;
+
+    /* SQ_LODATA(97), op=0, size=10, chunk=10("ABCDEFGHIJ"), SQ_EOT, sentinel 0x5A */
+    uint8_t wire[] = {
+        0x00, 97,
+        0x00, 0x00,
+        0x00, 0x00, 0x00, 10,
+        0x00, 10,
+        'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J',
+        0x00, SQLI_SQ_EOT,
+        0x5A
+    };
+    TEST_ASSERT_EQUAL_INT((ssize_t)sizeof(wire), send(write_fd, wire, sizeof(wire), 0));
+
+    uint8_t out[4] = {0};
+    size_t bytes_read = 0;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_receive_lob_read(conn, out, sizeof(out), &bytes_read));
+    TEST_ASSERT_EQUAL_UINT(4, bytes_read);
+    TEST_ASSERT_EQUAL_MEMORY("ABCD", out, 4);
+
+    uint8_t sentinel = 0;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_conn_read_exact(conn, read_fd, &sentinel, 1));
+    TEST_ASSERT_EQUAL_UINT8(0x5A, sentinel);
+
+    conn->socket_fd = -1;
+    sqli_destroy(conn);
+    close(read_fd);
+    close(write_fd);
+}
+
+void test_receive_error_one_byte_buffered_peeks_eot(void)
+{
+    int read_fd = -1, write_fd = -1;
+    if (create_socket_pair(&read_fd, &write_fd) != 0)
+        TEST_IGNORE_MESSAGE("socketpair unavailable for dispatch test");
+
+    sqli_conn_t *conn = NULL;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_create(&conn));
+    conn->socket_fd = read_fd;
+    conn->state = SQLI_CONN_READY;
+
+    /* Put the entire SQ_ERR body + first byte (0x00) of SQ_EOT in read_buf,
+     * and only the second byte (0x0C) of SQ_EOT + sentinel 0x5A on the socket. */
+    uint8_t err_body[] = {
+        0xFF, 0x38, /* sqlcode = -200 */
+        0x00, 0x00, /* isam = 0 */
+        0x00, 0x00, /* offset = 0 */
+        0x00, 0x02, /* msg_len = 2 */
+        'o', 'k',
+        0x00        /* first byte of SQ_EOT */
+    };
+    memcpy(conn->read_buf, err_body, sizeof(err_body));
+    conn->read_buf_pos = 0;
+    conn->read_buf_len = sizeof(err_body);
+
+    uint8_t tail[] = {SQLI_SQ_EOT, 0x5A};
+    TEST_ASSERT_EQUAL_INT((ssize_t)sizeof(tail), send(write_fd, tail, sizeof(tail), 0));
+
+    sqli_result_t result;
+    memset(&result, 0, sizeof(result));
+    TEST_ASSERT_EQUAL_INT(SQLI_PROTO_ERROR, sqli_receive_error(conn, read_fd, &result));
+    TEST_ASSERT_TRUE(result.saw_eot);
+
+    uint8_t sentinel = 0;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_conn_read_exact(conn, read_fd, &sentinel, 1));
+    TEST_ASSERT_EQUAL_UINT8(0x5A, sentinel);
+
+    sqli_result_cleanup(&result);
+    conn->socket_fd = -1;
+    sqli_destroy(conn);
+    close(read_fd);
+    close(write_fd);
+}
+
+void test_dispatch_dbopen_echo_odd_length_drains_padding(void)
+{
+    int read_fd = -1, write_fd = -1;
+    if (create_socket_pair(&read_fd, &write_fd) != 0)
+        TEST_IGNORE_MESSAGE("socketpair unavailable for dispatch test");
+
+    sqli_conn_t *conn = NULL;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_create(&conn));
+    conn->socket_fd = read_fd;
+    conn->state = SQLI_CONN_READY;
+
+    /* SQ_DBOPEN(36), name_len=5("abcde"), 1 pad byte, 2 flags bytes, SQ_EOT, then SQ_EOT to finish dispatch */
+    uint8_t wire[] = {
+        0x00, SQLI_SQ_DBOPEN,
+        0x00, 0x05,
+        'a', 'b', 'c', 'd', 'e', 0x00,
+        0x00, 0x00,
+        0x00, SQLI_SQ_EOT,
+        0x00, SQLI_SQ_EOT,
+        0x5A
+    };
+    TEST_ASSERT_EQUAL_INT((ssize_t)sizeof(wire), send(write_fd, wire, sizeof(wire), 0));
+
+    sqli_result_t result;
+    memset(&result, 0, sizeof(result));
+    result.require_eot = true;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_receive_dispatch(read_fd, &result, conn));
+
+    uint8_t sentinel = 0;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_conn_read_exact(conn, read_fd, &sentinel, 1));
+    TEST_ASSERT_EQUAL_UINT8(0x5A, sentinel);
+
+    sqli_result_cleanup(&result);
+    conn->socket_fd = -1;
+    sqli_destroy(conn);
+    close(read_fd);
+    close(write_fd);
 }

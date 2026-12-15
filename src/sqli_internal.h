@@ -242,9 +242,11 @@ struct sqli_conn {
     size_t env_var_count;
     size_t env_var_cap;
 
-    /* --- Smart Large Object cached routine handle --- */
+    /* --- Smart Large Object cached routine handles --- */
     int32_t lo_create_fphandle;
     char lo_create_dbname[128];
+    int32_t lo_create_clob_fphandle;
+    char lo_create_clob_dbname[128];
 };
 
 struct sqli_batch_result {

@@ -529,8 +529,16 @@ static sqli_status do_pam_handshake(sqli_conn_t *c)
         sqli_status rc = hs_read_be16(fd, &opcode);
         if (rc != SQLI_OK) return rc;
 
-        if (opcode == SQLI_SQ_ACCEPT) /* 127 */
+        if (opcode == SQLI_SQ_ACCEPT) { /* 127 */
+            uint16_t eot = 0;
+            rc = hs_read_be16(fd, &eot);
+            if (rc != SQLI_OK) return rc;
+            if (eot != SQLI_SQ_EOT) {
+                set_error_fmt(c, "PAM: expected EOT after SQ_ACCEPT, got %d", eot);
+                return SQLI_PROTO_ERROR;
+            }
             return SQLI_OK;
+        }
 
         if (opcode == SQLI_SQ_EXIT) { /* 56 */
             set_error(c, "PAM: server rejected authentication");
@@ -542,19 +550,26 @@ static sqli_status do_pam_handshake(sqli_conn_t *c)
             return SQLI_PROTO_ERROR;
         }
 
-        /* Read challenge: style(2), prompts(2), chal_len(2), data */
-        uint8_t ch_hdr[6];
-        rc = hs_read_exact(fd, ch_hdr, 6);
+        /* Read challenge: style(2), chal_len(2), data (+ odd pad), SQ_EOT(2) */
+        uint8_t ch_hdr[4];
+        rc = hs_read_exact(fd, ch_hdr, sizeof(ch_hdr));
         if (rc != SQLI_OK) return rc;
         uint16_t style    = (uint16_t)((ch_hdr[0] << 8) | ch_hdr[1]);
-        /* prompts at ch_hdr[2..3] — unused */
-        uint16_t chal_len = (uint16_t)((ch_hdr[4] << 8) | ch_hdr[5]);
+        uint16_t chal_len = (uint16_t)((ch_hdr[2] << 8) | ch_hdr[3]);
 
         /* Drain challenge data + even-padding */
         size_t to_drain = chal_len + (chal_len % 2 != 0 ? 1 : 0);
         if (to_drain > 0) {
             rc = hs_drain(fd, to_drain);
             if (rc != SQLI_OK) return rc;
+        }
+
+        uint16_t eot = 0;
+        rc = hs_read_be16(fd, &eot);
+        if (rc != SQLI_OK) return rc;
+        if (eot != SQLI_SQ_EOT) {
+            set_error_fmt(c, "PAM: expected EOT after SQ_CHALLENGE, got %d", eot);
+            return SQLI_PROTO_ERROR;
         }
 
         if (style == 3 || style == 4) {
@@ -918,13 +933,13 @@ c->fetch_buf_size = parse_u32_env_local("SQLI_FETCH_BUFSIZE", 4194304u, 1024u, 1
             goto out;
         } else {
             /* Step 4: Read and parse ASC-BINARY body (Bug #8) */
-            uint16_t body_len_field = (uint16_t)(resp_pdu - SQLI_SL_HEADER_SIZE);
-            if (body_len_field == 0) {
+            if (resp_pdu <= SQLI_SL_HEADER_SIZE) {
                 set_error_context(c, "connect/conacc", resp_type);
-                set_error(c, "empty ASC-BINARY body from server");
+                set_error(c, "empty or truncated ASC-BINARY body from server");
                 rc = SQLI_PROTO_ERROR;
                 goto out;
             }
+            uint16_t body_len_field = (uint16_t)(resp_pdu - SQLI_SL_HEADER_SIZE);
 
             uint8_t *resp_body = malloc(body_len_field);
             if (resp_body == NULL) {
@@ -1073,7 +1088,7 @@ c->fetch_buf_size = parse_u32_env_local("SQLI_FETCH_BUFSIZE", 4194304u, 1024u, 1
             if (peek_rc > 0) {
                 sqli_log(SQLI_LOG_DEBUG, "extra data after SQ_INFO, draining...");
                 uint8_t extra_buf[256];
-                ssize_t extra_len = sqli_tcp_read(c->socket_fd, extra_buf, sizeof(extra_buf));
+                ssize_t extra_len = sqli_tcp_read_some(c->socket_fd, extra_buf, sizeof(extra_buf));
                 sqli_log(SQLI_LOG_DEBUG, "drained %zd extra bytes after SQ_INFO", extra_len);
                 for (int ei = 0; ei < extra_len && ei < 32; ei++) {
                     sqli_log(SQLI_LOG_DEBUG, "  extra[%d]=0x%02x", ei, extra_buf[ei]);
@@ -1272,6 +1287,8 @@ void sqli_close(sqli_conn_t *conn)
     conn->database_open = 0;
     conn->lo_create_fphandle = -1;
     conn->lo_create_dbname[0] = '\0';
+    conn->lo_create_clob_fphandle = -1;
+    conn->lo_create_clob_dbname[0] = '\0';
     clear_error(conn);
 
     sqli_log(SQLI_LOG_DEBUG, "connection closed");
