@@ -1522,6 +1522,15 @@ static sqli_status sqli_stmt_execute_select(sqli_stmt_t *stmt)
  * sqli_execute — send SQ_ID + SQ_BIND + SQ_EXECUTE and receive result
  * ---------------------------------------------------------------- */
 
+/* Statements that return rows run through a cursor (OPEN/FETCH): SELECT and
+ * EXECUTE PROCEDURE/FUNCTION (statement type 56) with result columns. Every
+ * other statement type runs as SQ_EXECUTE. */
+static bool sqli_stmt_uses_cursor(const sqli_stmt_t *stmt)
+{
+    return stmt->result.statement_type == 2 ||
+           (stmt->result.statement_type == 56 && stmt->result.column_count > 0);
+}
+
 sqli_status sqli_execute(sqli_stmt_t *stmt)
 {
     if (stmt == NULL || stmt->insert_cursor || stmt->conn == NULL ||
@@ -1536,10 +1545,9 @@ sqli_status sqli_execute(sqli_stmt_t *stmt)
         return close_rc;
     clear_error(stmt->conn);
 
-    /* DESCRIBE for DML can describe input parameters. Only SELECT and
-     * returning EXECUTE PROCEDURE/FUNCTION (statement type 56) open cursors. */
-    if (stmt->result.statement_type == 2 ||
-        (stmt->result.statement_type == 56 && stmt->result.column_count > 0)) {
+    /* DESCRIBE for DML can describe input parameters; the statement type
+     * alone decides between cursor and SQ_EXECUTE. */
+    if (sqli_stmt_uses_cursor(stmt)) {
         sqli_status rc = sqli_stmt_execute_select(stmt);
         if (rc != SQLI_OK)
             (void)sqli_stmt_close_cursor_if_open(stmt);
@@ -1553,14 +1561,16 @@ sqli_status sqli_execute_cancelable(sqli_stmt_t *stmt, sqli_cancel_operation *op
 {
     if (stmt == NULL || operation == NULL)
         return SQLI_INVALID_ARGUMENT;
-    if (stmt->conn == NULL || stmt->conn->state != SQLI_CONN_READY ||
+    if (stmt->insert_cursor || stmt->conn == NULL || stmt->conn->state != SQLI_CONN_READY ||
         stmt->socket_fd < 0 || stmt->socket_fd != stmt->conn->socket_fd ||
         stmt->stmt_id < 0 || stmt->stmt_id > UINT16_MAX)
         return SQLI_INVALID_STATE;
-    /* DESCRIBE statement types, not wire opcodes (sqlstype.h). */
-    enum { statement_update = 4, statement_delete = 5, statement_insert = 6 };
-    unsigned type = stmt->result.statement_type;
-    if ((type != statement_update && type != statement_delete && type != statement_insert) ||
+    /* Every statement sqli_execute runs as SQ_EXECUTE can be interrupted, as
+     * with ESQL/C sqlbreak(): DML including DELETE/UPDATE without WHERE
+     * (SQ_DELALL 32, SQ_UPDALL 33, the classic long runners), SELECT ... INTO
+     * TEMP, DDL, UPDATE STATISTICS, EXECUTE PROCEDURE without results. Only
+     * cursor statements are refused. */
+    if (sqli_stmt_uses_cursor(stmt) ||
         stmt->cursor_open || stmt->batch_count != 0 || stmt->conn->in_batch ||
         (!stmt->conn->autocommit && !stmt->conn->in_transaction))
         return SQLI_UNSUPPORTED;

@@ -67,10 +67,12 @@ sqli_status sqli_cancel_operation_request(sqli_cancel_operation *operation,
  */
 sqli_status sqli_cancel_operation_snapshot(sqli_cancel_operation *operation,
                                          sqli_cancel_snapshot *out);
-/** Execute prepared INSERT/UPDATE/DELETE with a fresh cancellation capability.
- * Supports scalar bindings on POSIX TCP/TLS; WHERE CURRENT OF is excluded.
- * SELECT, FETCH, LOB streaming,
- * procedures, transaction commands, batches and implicit BEGIN are unsupported.
+/** Execute a prepared non-cursor statement with a fresh cancellation capability.
+ * Supports every statement executed via SQ_EXECUTE (DML including UPDATE/DELETE
+ * without WHERE, SELECT ... INTO TEMP, DDL, UPDATE STATISTICS, procedures
+ * without result columns) with scalar bindings on POSIX TCP/TLS.
+ * Cursor statements (SELECT, procedures returning rows), FETCH, LOB streaming,
+ * batches, insert cursors and implicit BEGIN are unsupported.
  * For manual transactions, call sqli_begin() explicitly beforehand.
  * Unsupported/precondition failures occur before registration and send no SQL.
  * PREPARE is a separate, ordinary call and is not covered by this capability.

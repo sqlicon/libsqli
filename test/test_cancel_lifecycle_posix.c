@@ -448,6 +448,36 @@ static void test_public_prestart_and_unsupported(void)
     TEST_ASSERT_EQUAL_UINT(0, send_calls);
 }
 
+static void test_public_accepts_every_statement_executed_without_cursor(void)
+{
+    /* 3 SELECT INTO TEMP, 4 UPDATE, 5 DELETE, 6 INSERT, 7/8 UPDATE/DELETE
+     * WHERE CURRENT OF, 16 CREATE INDEX, 29 ALTER TABLE, 30 UPDATE STATISTICS,
+     * 32 DELETE without WHERE, 33 UPDATE without WHERE, 56 EXECUTE PROCEDURE
+     * without results, 138 TRUNCATE. */
+    const int accepted[] = {3, 4, 5, 6, 7, 8, 16, 29, 30, 32, 33, 56, 138};
+    for (size_t i = 0; i < sizeof(accepted) / sizeof(accepted[0]); i++) {
+        sqli_stmt_t stmt = public_statement();
+        stmt.result.statement_type = accepted[i];
+        sqli_cancel_operation *fresh = NULL;
+        sqli_cancel_disposition disposition;
+        TEST_ASSERT_EQUAL(SQLI_OK, sqli_cancel_operation_create(&fresh));
+        TEST_ASSERT_EQUAL(SQLI_OK, sqli_cancel_operation_request(fresh, &disposition));
+        /* Requested before the start: accepted types end as CANCELED unsent. */
+        TEST_ASSERT_EQUAL_MESSAGE(SQLI_CANCELED, sqli_execute_cancelable(&stmt, fresh),
+                                  "statement type must be cancelable");
+        TEST_ASSERT_EQUAL(SQLI_OK, sqli_cancel_operation_destroy(fresh));
+    }
+    /* Cursor statements stay refused: SELECT, and type 56 with result columns. */
+    sqli_stmt_t stmt = public_statement();
+    stmt.result.statement_type = 56;
+    stmt.result.column_count = 1;
+    TEST_ASSERT_EQUAL(SQLI_UNSUPPORTED, sqli_execute_cancelable(&stmt, operation));
+    stmt.result.statement_type = 2;
+    stmt.result.column_count = 1;
+    TEST_ASSERT_EQUAL(SQLI_UNSUPPORTED, sqli_execute_cancelable(&stmt, operation));
+    TEST_ASSERT_EQUAL_UINT(0, send_calls);
+}
+
 static void test_public_latches_until_execute_written(void)
 {
     sqli_stmt_t stmt = public_statement();
@@ -566,6 +596,7 @@ int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_public_prestart_and_unsupported);
+    RUN_TEST(test_public_accepts_every_statement_executed_without_cursor);
     RUN_TEST(test_public_latches_until_execute_written);
     RUN_TEST(test_public_partial_write_is_unknown);
     RUN_TEST(test_public_missing_terminal_is_unknown);
