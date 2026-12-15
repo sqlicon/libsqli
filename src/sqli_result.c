@@ -142,13 +142,14 @@ sqli_status sqli_tuple_locate_column(const sqli_column_info *col_info,
         return SQLI_PROTO_ERROR;
 
     if (is_complex_type(type)) {
-        enum { header = 4 };
+        /* Collections arrive as a null marker and a 32-bit text length. */
+        enum { header = 5 };
         if (tuple_len - base < header)
             return SQLI_PROTO_ERROR;
         const uint8_t *p = tuple_buf + base;
-        uint32_t payload = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
-                           (uint32_t)p[2] << 8 | p[3];
-        if (payload > tuple_len - base - header)
+        uint32_t payload = (uint32_t)p[1] << 24 | (uint32_t)p[2] << 16 |
+                           (uint32_t)p[3] << 8 | p[4];
+        if (payload > tuple_len - base - header || (p[0] != 0 && payload != 0))
             return SQLI_PROTO_ERROR;
         *data_start = base + header;
         *data_len = payload;
@@ -301,7 +302,7 @@ bool sqli_is_stringy_type(uint8_t type)
 {
     return type == SQLI_TYPE_CHAR || type == SQLI_TYPE_NCHAR ||
            type == SQLI_TYPE_VARCHAR || type == SQLI_TYPE_NVCHAR ||
-           type == SQLI_TYPE_LVARCHAR;
+           type == SQLI_TYPE_LVARCHAR || is_complex_type(type);
 }
 
 sqli_status sqli_result_prepare_row_cache(sqli_result_t *result)
@@ -468,8 +469,8 @@ sqli_status sqli_result_prepare_row_cache(sqli_result_t *result)
         /* Spec §5.5: LVARCHAR / BOOLEAN / opaque / UDT 5-byte header:
          * [nullMarker(uint8)][length(int32 BE)][payload]
          * nullMarker != 0 signals NULL (length == 0, span = 5). */
-        if ((type == SQLI_TYPE_LVARCHAR || type == SQLI_TYPE_BOOL || type == SQLI_TYPE_DBOOLEAN) &&
-            data_len == 0 && span >= 5) {
+        if ((type == SQLI_TYPE_LVARCHAR || type == SQLI_TYPE_BOOL || type == SQLI_TYPE_DBOOLEAN ||
+             is_complex_type(type)) && data_len == 0 && span >= 5) {
             size_t prefix_pos = offset - span;
             if (result->tuple_buffer[prefix_pos] != 0)
                 is_null = 1;

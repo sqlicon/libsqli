@@ -2407,10 +2407,10 @@ void test_result_get_bytes_rejects_smart_lob_without_fetchblob(void)
 
 void test_collection_column_preserves_following_int_column(void)
 {
-    /* Col 0: SQLI_TYPE_SET with 4-byte BE length=3 and 3-byte payload
+    /* Col 0: SQLI_TYPE_SET with a null marker, a 4-byte length and text payload
      * Col 1: SQLI_TYPE_INT with value 0x0000002A (42) */
     uint8_t tuple[] = {
-        0x00, 0x00, 0x00, 0x03, 'a', 'b', 'c',
+        0x00, 0x00, 0x00, 0x00, 0x06, 'S', 'E', 'T', '{', '1', '}',
         0x00, 0x00, 0x00, 0x2A
     };
     uint8_t *rows[] = {tuple};
@@ -2431,6 +2431,14 @@ void test_collection_column_preserves_following_int_column(void)
     result.at_before_first = true;
 
     TEST_ASSERT_TRUE(sqli_result_next(&result));
+    char collection[16];
+    size_t required = 0;
+    bool collection_null = true;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK,
+        sqli_result_get_string_len(&result, 0, collection, sizeof(collection),
+                                   &required, &collection_null));
+    TEST_ASSERT_FALSE(collection_null);
+    TEST_ASSERT_EQUAL_STRING("SET{1}", collection);
     int32_t col1_val = 0;
     bool col1_null = true;
     TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_result_get_int(&result, 1, &col1_val, &col1_null));
