@@ -191,6 +191,7 @@ sqli_status sqli_descriptor_field_get_type(const sqli_descriptor_field_t *field,
         case SQLI_TYPE_NCHAR: case SQLI_TYPE_NVCHAR: case SQLI_TYPE_INT8:
         case SQLI_TYPE_SERIAL8: case SQLI_TYPE_BIGINT: case SQLI_TYPE_BIGSERIAL:
         case SQLI_TYPE_LVARCHAR: case SQLI_TYPE_BOOL: case SQLI_TYPE_DBOOLEAN:
+        case SQLI_TYPE_SET: case SQLI_TYPE_MULTISET: case SQLI_TYPE_LIST: case SQLI_TYPE_ROW:
         case SQLI_TYPE_CLOB: case SQLI_TYPE_BLOB:
             type = (sqli_column_type)(field->type_raw & 0xff);
             break;

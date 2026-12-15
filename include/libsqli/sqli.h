@@ -541,6 +541,10 @@ typedef enum {
     SQLI_TYPE_NVCHAR          = 16, /**< SQL NVCHAR column type. */
     SQLI_TYPE_INT8            = 17, /**< SQL INT8 column type. */
     SQLI_TYPE_SERIAL8         = 18, /**< SQL SERIAL8 column type. */
+    SQLI_TYPE_SET             = 19, /**< SQL SET column type. */
+    SQLI_TYPE_MULTISET        = 20, /**< SQL MULTISET column type. */
+    SQLI_TYPE_LIST            = 21, /**< SQL LIST column type. */
+    SQLI_TYPE_ROW             = 22, /**< SQL ROW column type. */
     SQLI_TYPE_BIGINT          = 52, /**< SQL BIGINT column type. */
     SQLI_TYPE_BIGSERIAL       = 53, /**< SQL BIGSERIAL column type. */
     SQLI_TYPE_LVARCHAR        = 40, /**< SQL LVARCHAR column type. */

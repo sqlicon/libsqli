@@ -64,6 +64,9 @@ ssize_t sqli_tcp_read_some(int fd, unsigned char *buf, size_t count);
  */
 ssize_t sqli_tcp_send(int fd, const unsigned char *buf, size_t count);
 
+/* Send authentication data without logging payload bytes. */
+ssize_t sqli_tcp_send_sensitive(int fd, const unsigned char *buf, size_t count);
+
 /*
  * Peek bytes without consuming them.
  * Returns:

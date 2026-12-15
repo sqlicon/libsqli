@@ -108,6 +108,12 @@ void test_result_scroll_navigation_server_cursor(void);
 void test_result_holdability_close_at_commit(void);
 void test_result_holdability_hold_over_commit(void);
 void test_result_holdability_rollback_closes_all(void);
+void test_tcp_send_sensitive_suppresses_byte_log(void);
+void test_receive_error_937_routine_diagnostic(void);
+void test_sblob_open_rejects_invalid_locator_hex(void);
+void test_sblob_read_handles_negative_one_size(void);
+void test_result_get_bytes_rejects_smart_lob_without_fetchblob(void);
+void test_collection_column_preserves_following_int_column(void);
 #endif
 
 /* Phase 4 tests */
@@ -560,6 +566,12 @@ int main(void)
     RUN_TEST(test_result_holdability_close_at_commit);
     RUN_TEST(test_result_holdability_hold_over_commit);
     RUN_TEST(test_result_holdability_rollback_closes_all);
+    RUN_TEST(test_tcp_send_sensitive_suppresses_byte_log);
+    RUN_TEST(test_receive_error_937_routine_diagnostic);
+    RUN_TEST(test_sblob_open_rejects_invalid_locator_hex);
+    RUN_TEST(test_sblob_read_handles_negative_one_size);
+    RUN_TEST(test_result_get_bytes_rejects_smart_lob_without_fetchblob);
+    RUN_TEST(test_collection_column_preserves_following_int_column);
     }
 #endif
 

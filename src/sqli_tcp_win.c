@@ -253,7 +253,7 @@ ssize_t sqli_tcp_read_some(int fd, unsigned char *buf, size_t count)
     return sqli_socket_recv_loop(fd, buf, count, false);
 }
 
-ssize_t sqli_tcp_send(int fd, const unsigned char *buf, size_t count)
+static ssize_t send_bytes(int fd, const unsigned char *buf, size_t count, bool trace)
 {
     if (fd < 0 || buf == NULL || count == 0)
         return -1;
@@ -277,10 +277,21 @@ ssize_t sqli_tcp_send(int fd, const unsigned char *buf, size_t count)
             sqli_log(SQLI_LOG_ERROR, "socket write returned 0 (EOF?)");
             break;
         }
-        dump_hex_full("SEND", buf + total, (size_t)n);
+        if (trace)
+            dump_hex_full("SEND", buf + total, (size_t)n);
         total += (size_t)n;
     }
     return (ssize_t)total;
+}
+
+ssize_t sqli_tcp_send(int fd, const unsigned char *buf, size_t count)
+{
+    return send_bytes(fd, buf, count, true);
+}
+
+ssize_t sqli_tcp_send_sensitive(int fd, const unsigned char *buf, size_t count)
+{
+    return send_bytes(fd, buf, count, false);
 }
 
 ssize_t sqli_tcp_peek(int fd, unsigned char *buf, size_t count)

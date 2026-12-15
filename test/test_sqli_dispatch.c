@@ -4,11 +4,14 @@
  * Tests DESCRIBE, TUPLE, DONE, ERROR parsing via local socketpairs.
  */
 
+#define _GNU_SOURCE
 #include "scalar_assertions.h"
 #include "sqli_result_internal.h"
 #include "unity.h"
 #include "libsqli/sqli.h"
+#include "libsqli/sqli_sblob.h"
 #include "sqli_internal.h"
+#include "sqli_tcp.h"
 
 #include <sys/socket.h>
 #include <unistd.h>
@@ -316,9 +319,9 @@ void test_get_bytes_fetchblob_roundtrip(void)
     result->column_count = 1;
     result->columns = calloc(1, sizeof(*result->columns));
     TEST_ASSERT_NOT_NULL(result->columns);
-    result->columns[0].type = SQLI_TYPE_BLOB;
+    result->columns[0].type = SQLI_TYPE_BYTE;
     result->columns[0].col_start_pos = 0;
-    result->columns[0].encoded_length = 16;
+    result->columns[0].encoded_length = 7;
     result->row_count = 1;
     result->cursor = 0;
     result->current_row = 0;
@@ -409,9 +412,9 @@ void test_get_bytes_empty_blob_returns_zero(void)
     result->column_count = 1;
     result->columns = calloc(1, sizeof(*result->columns));
     TEST_ASSERT_NOT_NULL(result->columns);
-    result->columns[0].type = SQLI_TYPE_BLOB;
+    result->columns[0].type = SQLI_TYPE_BYTE;
     result->columns[0].col_start_pos = 0;
-    result->columns[0].encoded_length = 16;
+    result->columns[0].encoded_length = 7;
     result->row_count = 1;
     result->cursor = 0;
     result->current_row = 0;
@@ -511,9 +514,9 @@ void test_stream_bytes_empty_blob_no_callback(void)
     result->column_count = 1;
     result->columns = calloc(1, sizeof(*result->columns));
     TEST_ASSERT_NOT_NULL(result->columns);
-    result->columns[0].type = SQLI_TYPE_BLOB;
+    result->columns[0].type = SQLI_TYPE_BYTE;
     result->columns[0].col_start_pos = 0;
-    result->columns[0].encoded_length = 16;
+    result->columns[0].encoded_length = 7;
     result->row_count = 1;
     result->cursor = 0;
     result->current_row = 0;
@@ -2179,4 +2182,261 @@ void test_connect_rejects_oversized_credentials(void)
     TEST_ASSERT_NOT_NULL(strstr(sqli_error(conn), "username exceeds 255-byte limit"));
     TEST_ASSERT_EQUAL_INT(-1, conn->socket_fd);
     sqli_destroy(conn);
+}
+
+static int dummy_stream_cb(const uint8_t *chunk, size_t len, void *ctx)
+{
+    (void)chunk;
+    (void)len;
+    if (ctx != NULL)
+        (*(size_t *)ctx)++;
+    return 0;
+}
+
+void test_tcp_send_sensitive_suppresses_byte_log(void)
+{
+    int read_fd = -1, write_fd = -1;
+    if (create_socket_pair(&read_fd, &write_fd) != 0)
+        TEST_IGNORE_MESSAGE("socketpair unavailable");
+
+    const char *prev_env = getenv("SQLI_LOG_BYTES");
+    char saved_env[16] = {0};
+    bool had_env = (prev_env != NULL);
+    if (had_env)
+        snprintf(saved_env, sizeof(saved_env), "%s", prev_env);
+    setenv("SQLI_LOG_BYTES", "1", 1);
+
+    /* Capture stderr into a pipe while sending sensitive bytes */
+    int err_pipe[2];
+    TEST_ASSERT_EQUAL_INT(0, pipe(err_pipe));
+    fflush(stderr);
+    int saved_stderr = dup(STDERR_FILENO);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(0, saved_stderr);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(0, dup2(err_pipe[1], STDERR_FILENO));
+
+    const unsigned char secret[] = "SuperSecretPass!";
+    ssize_t sent = sqli_tcp_send_sensitive(write_fd, secret, sizeof(secret) - 1);
+    fflush(stderr);
+
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(0, dup2(saved_stderr, STDERR_FILENO));
+    close(saved_stderr);
+    close(err_pipe[1]);
+
+    if (had_env)
+        setenv("SQLI_LOG_BYTES", saved_env, 1);
+    else
+        unsetenv("SQLI_LOG_BYTES");
+
+    TEST_ASSERT_EQUAL_INT((int)(sizeof(secret) - 1), (int)sent);
+
+    unsigned char recv_buf[32] = {0};
+    ssize_t recvd = recv(read_fd, recv_buf, sizeof(recv_buf), 0);
+    TEST_ASSERT_EQUAL_INT((int)(sizeof(secret) - 1), (int)recvd);
+    TEST_ASSERT_EQUAL_MEMORY(secret, recv_buf, sizeof(secret) - 1);
+
+    char err_buf[256] = {0};
+    ssize_t err_n = read(err_pipe[0], err_buf, sizeof(err_buf) - 1);
+    close(err_pipe[0]);
+    TEST_ASSERT_EQUAL_INT(0, (int)err_n);
+
+    close(read_fd);
+    close(write_fd);
+}
+
+void test_receive_error_937_routine_diagnostic(void)
+{
+    int read_fd = -1, write_fd = -1;
+    if (create_socket_pair(&read_fd, &write_fd) != 0)
+        TEST_IGNORE_MESSAGE("socketpair unavailable");
+
+    /* Build SQ_ERR(-937):
+     *   opcode=13(2), sqlcode=-937(2), isamcode=0(2),
+     *   offset(2), msg1(len=2,"ok"), sqlstate(5,"U0001") + pad(1),
+     *   msg2(len=4,"boom"), SQ_EOT(2)
+     */
+    const uint8_t wire[] = {
+        0x00, SQLI_SQ_ERR,
+        0xFC, 0x57,             /* -937 */
+        0x00, 0x00,             /* isam = 0 */
+        0x00, 0x00,             /* offset (2 bytes, remove_64k_limit = 0) */
+        0x00, 0x02, 'o', 'k',   /* first message */
+        'U', '0', '0', '0', '1', 0x00, /* 5-byte SQLSTATE + 1-byte pad */
+        0x00, 0x04, 'b', 'o', 'o', 'm', /* second message */
+        0x00, SQLI_SQ_EOT
+    };
+    TEST_ASSERT_EQUAL_INT((int)sizeof(wire), (int)write(write_fd, wire, sizeof(wire)));
+
+    sqli_conn_t conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.state = SQLI_CONN_READY;
+    conn.socket_fd = read_fd;
+
+    sqli_result_t res;
+    memset(&res, 0, sizeof(res));
+    res.owner_conn = &conn;
+
+    TEST_ASSERT_EQUAL_INT(SQLI_PROTO_ERROR, sqli_receive_dispatch(read_fd, &res, &conn));
+    TEST_ASSERT_TRUE(res.saw_error);
+    TEST_ASSERT_TRUE(res.saw_eot);
+    TEST_ASSERT_EQUAL_INT(-937, conn.error_info.sqlcode);
+    TEST_ASSERT_EQUAL_STRING("U0001", conn.error_info.sqlstate);
+    TEST_ASSERT_NOT_NULL(strstr(conn.error_info.message, "boom"));
+
+    sqli_result_cleanup(&res);
+    close(read_fd);
+    close(write_fd);
+}
+
+void test_sblob_open_rejects_invalid_locator_hex(void)
+{
+    sqli_conn_t conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.state = SQLI_CONN_READY;
+    conn.socket_fd = -1;
+
+    int lofd = 42;
+    /* SQL injection attempt */
+    TEST_ASSERT_EQUAL_INT(SQLI_INVALID_ARGUMENT,
+        sqli_sblob_open(&conn, "deadbeef'::BLOB, 4); DROP TABLE t; --", SQLI_LO_RDONLY, &lofd));
+    TEST_ASSERT_EQUAL_INT(-1, lofd);
+
+    /* Odd-length hex */
+    TEST_ASSERT_EQUAL_INT(SQLI_INVALID_ARGUMENT,
+        sqli_sblob_open(&conn, "abc", SQLI_LO_RDONLY, &lofd));
+
+    /* Empty string */
+    TEST_ASSERT_EQUAL_INT(SQLI_INVALID_ARGUMENT,
+        sqli_sblob_open(&conn, "", SQLI_LO_RDONLY, &lofd));
+
+    /* Non-hex character */
+    TEST_ASSERT_EQUAL_INT(SQLI_INVALID_ARGUMENT,
+        sqli_sblob_open(&conn, "00zz", SQLI_LO_RDONLY, &lofd));
+}
+
+void test_sblob_read_handles_negative_one_size(void)
+{
+    int read_fd = -1, write_fd = -1;
+    if (create_socket_pair(&read_fd, &write_fd) != 0)
+        TEST_IGNORE_MESSAGE("socketpair unavailable");
+
+    /* Server replies to SQ_LODATA read with size = -1 (0xFFFFFFFF), followed by SQ_DONE + SQ_EOT. */
+    uint8_t resp[64];
+    size_t p = 0;
+    resp[p++] = 0x00; resp[p++] = SQLI_SQ_LODATA;
+    resp[p++] = 0x00; resp[p++] = 0x00; /* operation = 0 (LO_READ) */
+    resp[p++] = 0xFF; resp[p++] = 0xFF; resp[p++] = 0xFF; resp[p++] = 0xFF; /* size = -1 */
+    p += build_done_response(resp + p, 0);
+    resp[p++] = 0x00; resp[p++] = SQLI_SQ_EOT;
+    TEST_ASSERT_EQUAL_INT((int)p, (int)write(write_fd, resp, p));
+
+    sqli_conn_t conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.state = SQLI_CONN_READY;
+    conn.socket_fd = read_fd;
+
+    uint8_t out[16] = {0};
+    size_t bytes_read = 99;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_sblob_read(&conn, 1, out, sizeof(out), &bytes_read));
+    TEST_ASSERT_EQUAL_UINT(0, bytes_read);
+
+    close(read_fd);
+    close(write_fd);
+}
+
+void test_result_get_bytes_rejects_smart_lob_without_fetchblob(void)
+{
+    int read_fd = -1, write_fd = -1;
+    if (create_socket_pair(&read_fd, &write_fd) != 0)
+        TEST_IGNORE_MESSAGE("socketpair unavailable");
+    set_nonblocking(write_fd);
+
+    sqli_conn_t conn;
+    memset(&conn, 0, sizeof(conn));
+    conn.state = SQLI_CONN_READY;
+    conn.socket_fd = read_fd;
+
+    /* 5-byte opaque header: nullMarker=0, len=4, payload="loc!" */
+    uint8_t tuple[] = {0x00, 0x00, 0x00, 0x00, 0x04, 'l', 'o', 'c', '!'};
+    uint8_t *rows[] = {tuple};
+    size_t lens[] = {sizeof(tuple)};
+
+    const sqli_column_type types[2] = {SQLI_TYPE_BLOB, SQLI_TYPE_CLOB};
+    for (size_t t = 0; t < 2; t++) {
+        sqli_result_t result;
+        memset(&result, 0, sizeof(result));
+        result.owner_conn = &conn;
+        result.stmt_id = 1;
+        result.rows = rows;
+        result.row_lens = lens;
+        result.row_count = 1;
+        result.column_count = 1;
+        result.columns = calloc(1, sizeof(*result.columns));
+        TEST_ASSERT_NOT_NULL(result.columns);
+        result.columns[0].type = types[t];
+        result.cursor = -1;
+        result.current_row = -1;
+        result.at_before_first = true;
+
+        TEST_ASSERT_TRUE(sqli_result_next(&result));
+
+        uint8_t buf[16];
+        size_t req = 0;
+        bool is_null = false;
+        TEST_ASSERT_EQUAL_INT(SQLI_TYPE_MISMATCH,
+            sqli_result_get_bytes(&result, 0, buf, sizeof(buf), &req, &is_null));
+
+        size_t calls = 0;
+        TEST_ASSERT_EQUAL_INT(SQLI_TYPE_MISMATCH,
+            sqli_result_stream_bytes(&result, 0, 8, dummy_stream_cb, &calls));
+        TEST_ASSERT_EQUAL_UINT(0, calls);
+
+        /* Ensure zero bytes (no SQ_FETCHBLOB) were written to the socket. */
+        uint8_t wire[32];
+        ssize_t n = recv(write_fd, wire, sizeof(wire), MSG_DONTWAIT);
+        TEST_ASSERT_TRUE(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+        result.rows = NULL;
+        result.row_lens = NULL;
+        sqli_result_cleanup(&result);
+    }
+
+    close(read_fd);
+    close(write_fd);
+}
+
+void test_collection_column_preserves_following_int_column(void)
+{
+    /* Col 0: SQLI_TYPE_SET with 4-byte BE length=3 and 3-byte payload
+     * Col 1: SQLI_TYPE_INT with value 0x0000002A (42) */
+    uint8_t tuple[] = {
+        0x00, 0x00, 0x00, 0x03, 'a', 'b', 'c',
+        0x00, 0x00, 0x00, 0x2A
+    };
+    uint8_t *rows[] = {tuple};
+    size_t lens[] = {sizeof(tuple)};
+
+    sqli_result_t result;
+    memset(&result, 0, sizeof(result));
+    result.rows = rows;
+    result.row_lens = lens;
+    result.row_count = 1;
+    result.column_count = 2;
+    result.columns = calloc(2, sizeof(*result.columns));
+    TEST_ASSERT_NOT_NULL(result.columns);
+    result.columns[0].type = SQLI_TYPE_SET;
+    result.columns[1].type = SQLI_TYPE_INT;
+    result.cursor = -1;
+    result.current_row = -1;
+    result.at_before_first = true;
+
+    TEST_ASSERT_TRUE(sqli_result_next(&result));
+    int32_t col1_val = 0;
+    bool col1_null = true;
+    TEST_ASSERT_EQUAL_INT(SQLI_OK, sqli_result_get_int(&result, 1, &col1_val, &col1_null));
+    TEST_ASSERT_FALSE(col1_null);
+    TEST_ASSERT_EQUAL_INT32(42, col1_val);
+
+    result.rows = NULL;
+    result.row_lens = NULL;
+    sqli_result_cleanup(&result);
 }

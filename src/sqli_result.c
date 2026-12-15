@@ -98,6 +98,12 @@ void sqli_base100_complement(uint8_t *digits, size_t ndgts)
     }
 }
 
+static bool is_complex_type(uint8_t type)
+{
+    return type == SQLI_TYPE_SET || type == SQLI_TYPE_MULTISET ||
+           type == SQLI_TYPE_LIST || type == SQLI_TYPE_ROW;
+}
+
 static int sqli_type_is_two_byte_prefixed(uint8_t type)
 {
     switch (type) {
@@ -134,6 +140,21 @@ sqli_status sqli_tuple_locate_column(const sqli_column_info *col_info,
 
     if (base >= tuple_len)
         return SQLI_PROTO_ERROR;
+
+    if (is_complex_type(type)) {
+        enum { header = 4 };
+        if (tuple_len - base < header)
+            return SQLI_PROTO_ERROR;
+        const uint8_t *p = tuple_buf + base;
+        uint32_t payload = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
+                           (uint32_t)p[2] << 8 | p[3];
+        if (payload > tuple_len - base - header)
+            return SQLI_PROTO_ERROR;
+        *data_start = base + header;
+        *data_len = payload;
+        *span = header + (size_t)payload;
+        return SQLI_OK;
+    }
 
     /* CHAR/NCHAR can arrive in either fixed-width or 1-byte-prefixed layout.
      * Prefer fixed-width (declared width) because it always advances the offset
@@ -360,7 +381,7 @@ sqli_status sqli_result_prepare_row_cache(sqli_result_t *result)
             } else {
                 rc = SQLI_PROTO_ERROR;
             }
-        } else if (type == SQLI_TYPE_BOOL ||
+        } else if (is_complex_type(type) || type == SQLI_TYPE_BOOL ||
                    type == SQLI_TYPE_LVARCHAR ||
                    type == SQLI_TYPE_BLOB ||
                    type == SQLI_TYPE_CLOB) {

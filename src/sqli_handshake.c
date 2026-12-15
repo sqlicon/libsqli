@@ -573,7 +573,7 @@ static sqli_status do_pam_handshake(sqli_conn_t *c)
                 set_error(c, "PAM: password exceeds 512-byte response limit");
                 return SQLI_INVALID_STATE;
             }
-            size_t resp_total = 4 + pass_len + (pass_len % 2 != 0 ? 1 : 0);
+            size_t resp_total = 4 + pass_len + (pass_len % 2 != 0 ? 1 : 0) + 2;
             uint8_t *resp = malloc(resp_total);
             if (resp == NULL) return SQLI_ALLOC_FAIL;
             size_t rp = 0;
@@ -582,7 +582,9 @@ static sqli_status do_pam_handshake(sqli_conn_t *c)
             resp[rp++] = (uint8_t)(pass_len & 0xFF);
             memcpy(resp + rp, pass, pass_len); rp += pass_len;
             if (pass_len % 2 != 0) resp[rp++] = 0;
-            ssize_t sent = sqli_tcp_send(fd, resp, rp);
+            resp[rp++] = 0; resp[rp++] = SQLI_SQ_EOT; /* 0x000c */
+            ssize_t sent = sqli_tcp_send_sensitive(fd, resp, rp);
+            memset(resp, 0, resp_total);
             free(resp);
             if (sent != (ssize_t)rp) {
                 set_error(c, "PAM: failed to send password response");
@@ -865,7 +867,7 @@ c->fetch_buf_size = parse_u32_env_local("SQLI_FETCH_BUFSIZE", 4194304u, 1024u, 1
         }
         sqli_log(SQLI_LOG_DEBUG, "SL header[0:6]=%02x %02x %02x %02x %02x %02x",
                  conreq_buf[0], conreq_buf[1], conreq_buf[2], conreq_buf[3], conreq_buf[4], conreq_buf[5]);
-        sent = sqli_tcp_send(c->socket_fd, conreq_buf, (size_t)pdu_size);
+        sent = sqli_tcp_send_sensitive(c->socket_fd, conreq_buf, (size_t)pdu_size);
         sqli_log(SQLI_LOG_DEBUG, "sent=%zd pdu_size=%u", sent, pdu_size);
         if (sent < 0 || (size_t)sent != pdu_size) {
             set_error(c, "failed to send connection request");

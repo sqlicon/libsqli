@@ -57,6 +57,19 @@ sqli_status sqli_sblob_open(sqli_conn_t *conn, const char *locator_hex, int mode
     if (conn == NULL || locator_hex == NULL || out_lofd == NULL)
         return SQLI_INVALID_STATE;
 
+    *out_lofd = -1;
+    size_t length = 0;
+    while (locator_hex[length] != '\0') {
+        char digit = locator_hex[length];
+        if (length >= SQLI_SBLOB_LOCATOR_MAX * 2 ||
+            !((digit >= '0' && digit <= '9') || (digit >= 'A' && digit <= 'F') ||
+              (digit >= 'a' && digit <= 'f')))
+            return SQLI_INVALID_ARGUMENT;
+        ++length;
+    }
+    if (length == 0 || length % 2 != 0)
+        return SQLI_INVALID_ARGUMENT;
+
     char sql[512];
     int n = snprintf(sql, sizeof(sql), "SELECT ifx_lo_open('%s'::BLOB, %d) FROM sysmaster:sysdual", locator_hex, mode);
     if (n < 0 || (size_t)n >= sizeof(sql))
@@ -121,118 +134,7 @@ sqli_status sqli_sblob_read(sqli_conn_t *conn, int lofd, void *buf, size_t nbyte
         return SQLI_IO_ERROR;
     }
 
-    /* Response header: opcode(2), optype(2), fileSize(4) */
-    uint16_t resp_op = 0;
-    while (1) {
-        uint8_t op_buf[2];
-        if (sqli_tcp_read(fd, op_buf, 2) != 2) {
-            set_error(conn, "failed to read SQ_LODATA response header");
-            return SQLI_IO_ERROR;
-        }
-        resp_op = (uint16_t)((op_buf[0] << 8) | op_buf[1]);
-        if (resp_op == SQLI_SQ_EOT)
-            continue;
-        break;
-    }
-
-    if (resp_op == SQLI_SQ_ERR) {
-        sqli_result_t tmp_res;
-        memset(&tmp_res, 0, sizeof(tmp_res));
-        sqli_receive_error(conn, fd, &tmp_res);
-        sqli_result_cleanup(&tmp_res);
-        return SQLI_ERR;
-    }
-
-    if (resp_op != 97) {
-        sqli_log(SQLI_LOG_ERROR, "unexpected SQ_LODATA response opcode: %u", resp_op);
-        set_error(conn, "unexpected opcode in SQ_LODATA read response");
-        return SQLI_PROTO_ERROR;
-    }
-
-    uint8_t body[6];
-    if (sqli_tcp_read(fd, body, sizeof(body)) != (ssize_t)sizeof(body)) {
-        set_error(conn, "failed to read SQ_LODATA response body");
-        return SQLI_IO_ERROR;
-    }
-
-    int32_t file_size = (int32_t)(((uint32_t)body[2] << 24) | ((uint32_t)body[3] << 16) |
-                                  ((uint32_t)body[4] << 8)  | (uint32_t)body[5]);
-    if (file_size <= 0) {
-        while (1) {
-            uint8_t tr_op[2];
-            if (sqli_tcp_read(fd, tr_op, 2) != 2) return SQLI_IO_ERROR;
-            uint16_t top = (uint16_t)((tr_op[0] << 8) | tr_op[1]);
-            if (top == SQLI_SQ_EOT) break;
-            if (top == SQLI_SQ_DONE) {
-                uint8_t done_buf[10];
-                if (sqli_tcp_read(fd, done_buf, 10) != 10) return SQLI_IO_ERROR;
-            }
-        }
-        *bytes_read = 0;
-        return SQLI_OK;
-    }
-
-    size_t stream_expected = (size_t)file_size < (size_t)req_len ? (size_t)file_size : (size_t)req_len;
-    size_t total_streamed = 0;
-    size_t total_copied = 0;
-    uint8_t *out_ptr = (uint8_t *)buf;
-
-    while (total_streamed < stream_expected) {
-        uint8_t clen_buf[2];
-        if (sqli_tcp_read(fd, clen_buf, 2) != 2) {
-            set_error(conn, "failed to read SQ_LODATA chunk length");
-            return SQLI_IO_ERROR;
-        }
-        uint16_t chlen = (uint16_t)((clen_buf[0] << 8) | clen_buf[1]);
-        if (chlen == 0)
-            break;
-
-        size_t to_copy = (size_t)chlen;
-        if (total_copied + to_copy > nbytes)
-            to_copy = nbytes > total_copied ? nbytes - total_copied : 0;
-
-        if (to_copy > 0) {
-            if (sqli_tcp_read(fd, out_ptr + total_copied, to_copy) != (ssize_t)to_copy) {
-                set_error(conn, "failed to read SQ_LODATA chunk payload");
-                return SQLI_IO_ERROR;
-            }
-            total_copied += to_copy;
-        }
-        if (to_copy < (size_t)chlen) {
-            size_t discard = (size_t)chlen - to_copy;
-            uint8_t discard_buf[512];
-            while (discard > 0) {
-                size_t d = discard > sizeof(discard_buf) ? sizeof(discard_buf) : discard;
-                if (sqli_tcp_read(fd, discard_buf, d) != (ssize_t)d)
-                    return SQLI_IO_ERROR;
-                discard -= d;
-            }
-        }
-
-        if (chlen & 1) {
-            uint8_t pad;
-            if (sqli_tcp_read(fd, &pad, 1) != 1)
-                return SQLI_IO_ERROR;
-        }
-
-        total_streamed += chlen;
-    }
-
-    /* Drain trailing SQ_DONE / SQ_EOT */
-    while (1) {
-        uint8_t tr_op[2];
-        if (sqli_tcp_read(fd, tr_op, 2) != 2) return SQLI_IO_ERROR;
-        uint16_t top = (uint16_t)((tr_op[0] << 8) | tr_op[1]);
-        if (top == SQLI_SQ_EOT) break;
-        if (top == SQLI_SQ_DONE) {
-            uint8_t done_buf[10];
-            if (sqli_tcp_read(fd, done_buf, 10) != 10) return SQLI_IO_ERROR;
-        }
-    }
-
-    *bytes_read = total_copied;
-    clear_error(conn);
-    return SQLI_OK;
+    return sqli_receive_lob_read(conn, buf, (size_t)req_len, bytes_read);
 }
 
 sqli_status sqli_sblob_read_seek(sqli_conn_t *conn, int lofd, int64_t offset,
@@ -295,113 +197,7 @@ sqli_status sqli_sblob_read_seek(sqli_conn_t *conn, int lofd, int64_t offset,
         return SQLI_IO_ERROR;
     }
 
-    uint16_t resp_op = 0;
-    while (1) {
-        uint8_t op_buf[2];
-        if (sqli_tcp_read(fd, op_buf, 2) != 2) {
-            set_error(conn, "failed to read SQ_LODATA seek response opcode");
-            return SQLI_IO_ERROR;
-        }
-        resp_op = (uint16_t)((op_buf[0] << 8) | op_buf[1]);
-        if (resp_op == SQLI_SQ_EOT)
-            continue;
-        break;
-    }
-
-    if (resp_op == SQLI_SQ_ERR) {
-        sqli_result_t tmp_res;
-        memset(&tmp_res, 0, sizeof(tmp_res));
-        sqli_receive_error(conn, fd, &tmp_res);
-        sqli_result_cleanup(&tmp_res);
-        return SQLI_ERR;
-    }
-
-    if (resp_op != 97) {
-        set_error(conn, "unexpected opcode in SQ_LODATA seek response");
-        return SQLI_PROTO_ERROR;
-    }
-
-    uint8_t body[6];
-    if (sqli_tcp_read(fd, body, sizeof(body)) != (ssize_t)sizeof(body)) {
-        set_error(conn, "failed to read SQ_LODATA seek response body");
-        return SQLI_IO_ERROR;
-    }
-
-    int32_t remaining_size = (int32_t)(((uint32_t)body[2] << 24) | ((uint32_t)body[3] << 16) |
-                                       ((uint32_t)body[4] << 8)  | (uint32_t)body[5]);
-    if (remaining_size <= 0) {
-        while (1) {
-            uint8_t tr_op[2];
-            if (sqli_tcp_read(fd, tr_op, 2) != 2) return SQLI_IO_ERROR;
-            uint16_t top = (uint16_t)((tr_op[0] << 8) | tr_op[1]);
-            if (top == SQLI_SQ_EOT) break;
-            if (top == SQLI_SQ_DONE) {
-                uint8_t done_buf[10];
-                if (sqli_tcp_read(fd, done_buf, 10) != 10) return SQLI_IO_ERROR;
-            }
-        }
-        *bytes_read = 0;
-        return SQLI_OK;
-    }
-
-    size_t stream_expected = (size_t)remaining_size < (size_t)req_len ? (size_t)remaining_size : (size_t)req_len;
-    size_t total_streamed = 0;
-    size_t total_copied = 0;
-    uint8_t *out_ptr = (uint8_t *)buf;
-
-    while (total_streamed < stream_expected) {
-        uint8_t clen_buf[2];
-        if (sqli_tcp_read(fd, clen_buf, 2) != 2)
-            return SQLI_IO_ERROR;
-        uint16_t chlen = (uint16_t)((clen_buf[0] << 8) | clen_buf[1]);
-        if (chlen == 0)
-            break;
-
-        size_t to_copy = (size_t)chlen;
-        if (total_copied + to_copy > nbytes)
-            to_copy = nbytes > total_copied ? nbytes - total_copied : 0;
-
-        if (to_copy > 0) {
-            if (sqli_tcp_read(fd, out_ptr + total_copied, to_copy) != (ssize_t)to_copy)
-                return SQLI_IO_ERROR;
-            total_copied += to_copy;
-        }
-
-        if (to_copy < (size_t)chlen) {
-            size_t discard = (size_t)chlen - to_copy;
-            uint8_t discard_buf[512];
-            while (discard > 0) {
-                size_t d = discard > sizeof(discard_buf) ? sizeof(discard_buf) : discard;
-                if (sqli_tcp_read(fd, discard_buf, d) != (ssize_t)d)
-                    return SQLI_IO_ERROR;
-                discard -= d;
-            }
-        }
-
-        if (chlen & 1) {
-            uint8_t pad;
-            if (sqli_tcp_read(fd, &pad, 1) != 1)
-                return SQLI_IO_ERROR;
-        }
-
-        total_streamed += chlen;
-    }
-
-    /* Drain trailing SQ_DONE / SQ_EOT */
-    while (1) {
-        uint8_t tr_op[2];
-        if (sqli_tcp_read(fd, tr_op, 2) != 2) return SQLI_IO_ERROR;
-        uint16_t top = (uint16_t)((tr_op[0] << 8) | tr_op[1]);
-        if (top == SQLI_SQ_EOT) break;
-        if (top == SQLI_SQ_DONE) {
-            uint8_t done_buf[10];
-            if (sqli_tcp_read(fd, done_buf, 10) != 10) return SQLI_IO_ERROR;
-        }
-    }
-
-    *bytes_read = total_copied;
-    clear_error(conn);
-    return SQLI_OK;
+    return sqli_receive_lob_read(conn, buf, (size_t)req_len, bytes_read);
 }
 
 sqli_status sqli_sblob_write(sqli_conn_t *conn, int lofd, const void *buf, size_t nbytes, size_t *bytes_written)

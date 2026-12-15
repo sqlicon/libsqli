@@ -420,8 +420,10 @@ sqli_status sqli_result_get_bytes(sqli_result_t *result, size_t col_index,
     if (result->cur_col_is_null == NULL)
         return SQLI_INVALID_STATE;
     bool null_value = result->cur_col_is_null[col_index] != 0;
+    if (column->type == SQLI_TYPE_BLOB || column->type == SQLI_TYPE_CLOB)
+        return SQLI_TYPE_MISMATCH;
     uint8_t *lob = NULL;
-    if (!null_value && sqli_is_lob_like_type((uint8_t)column->type)) {
+    if (!null_value && sqli_is_legacy_lob_type((uint8_t)column->type)) {
         status = sqli_fetchblob_materialize(result, col_index, &lob, &length);
         if (status != SQLI_OK) {
             free(lob);
@@ -659,7 +661,9 @@ sqli_status sqli_result_stream_bytes(sqli_result_t *result, size_t col_index,
         return SQLI_OK;
 
     const sqli_column_info *col = &result->columns[(size_t)col_index];
-    if (sqli_is_lob_like_type((uint8_t)col->type)) {
+    if (col->type == SQLI_TYPE_BLOB || col->type == SQLI_TYPE_CLOB)
+        return SQLI_TYPE_MISMATCH;
+    if (sqli_is_legacy_lob_type((uint8_t)col->type)) {
         uint8_t *lob = NULL;
         size_t lob_len = 0;
         sqli_status frc = sqli_fetchblob_materialize(result, col_index, &lob, &lob_len);

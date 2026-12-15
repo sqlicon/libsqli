@@ -405,8 +405,8 @@ sqli_status sqli_fetchblob_materialize(sqli_result_t *result, size_t col_index,
     *blob_len = 0;
 
     const sqli_column_info *col = &result->columns[(size_t)col_index];
-    if (!sqli_is_lob_like_type((uint8_t)col->type))
-        return SQLI_INVALID_STATE;
+    if (!sqli_is_legacy_lob_type((uint8_t)col->type))
+        return SQLI_TYPE_MISMATCH;
     if (result->owner_conn == NULL || result->owner_conn->state != SQLI_CONN_READY ||
         result->owner_conn->socket_fd < 0 || result->stmt_id < 0)
         return SQLI_INVALID_STATE;
@@ -1021,6 +1021,73 @@ static sqli_status receive_done(int fd, sqli_result_t *r, sqli_conn_t *conn)
     return SQLI_OK;
 }
 
+sqli_status sqli_receive_lob_read(sqli_conn_t *conn, uint8_t *out, size_t capacity,
+                                  size_t *bytes_read)
+{
+    int fd = conn->socket_fd;
+    uint16_t opcode;
+    sqli_result_t trailer = {0};
+    sqli_status rc;
+    do {
+        rc = read_be16(conn, fd, &opcode);
+        if (rc != SQLI_OK) return rc;
+    } while (opcode == SQLI_SQ_EOT);
+    if (opcode == SQLI_SQ_ERR)
+        return sqli_receive_error(conn, fd, &trailer);
+    if (opcode != SQLI_SQ_LODATA)
+        return SQLI_PROTO_ERROR;
+
+    uint16_t operation;
+    uint32_t size;
+    rc = read_be16(conn, fd, &operation);
+    if (rc != SQLI_OK) return rc;
+    rc = read_be32(conn, fd, &size);
+    if (rc != SQLI_OK) return rc;
+    if (operation > 1)
+        return SQLI_PROTO_ERROR;
+    size_t expected = size > INT32_MAX ? 0 : size;
+    if (expected > capacity)
+        expected = capacity;
+    size_t count = 0;
+    while (count < expected) {
+        uint16_t chunk;
+        rc = read_be16(conn, fd, &chunk);
+        if (rc != SQLI_OK) return rc;
+        if (chunk == 0 || chunk == UINT16_MAX)
+            break;
+        if (chunk > expected - count)
+            return SQLI_PROTO_ERROR;
+        rc = read_exact(conn, fd, out + count, chunk);
+        if (rc != SQLI_OK) return rc;
+        if (chunk % 2 != 0) {
+            rc = drain_bytes(conn, fd, 1);
+            if (rc != SQLI_OK) return rc;
+        }
+        count += chunk;
+    }
+
+    rc = read_be16(conn, fd, &opcode);
+    if (rc != SQLI_OK) return rc;
+    if (opcode == 0 || opcode == UINT16_MAX) {
+        rc = read_be16(conn, fd, &opcode);
+        if (rc != SQLI_OK) return rc;
+    }
+    if (opcode == SQLI_SQ_ERR)
+        return sqli_receive_error(conn, fd, &trailer);
+    if (opcode == SQLI_SQ_DONE) {
+        rc = receive_done(fd, &trailer, conn);
+        if (rc != SQLI_OK) return rc;
+        if (!trailer.saw_eot) {
+            rc = read_be16(conn, fd, &opcode);
+            if (rc != SQLI_OK) return rc;
+        }
+    }
+    if (!trailer.saw_eot && opcode != SQLI_SQ_EOT)
+        return SQLI_PROTO_ERROR;
+    *bytes_read = count;
+    return SQLI_OK;
+}
+
 static sqli_status receive_insertdone(int fd, sqli_conn_t *conn, sqli_result_t *result)
 {
     /* SQ_INSERTDONE payload starts with SERIAL8 in Informix INT8 format (10 bytes).
@@ -1133,11 +1200,8 @@ static sqli_status receive_cost(sqli_conn_t *conn, int fd)
 /* ----------------------------------------------------------------
  * ERROR (opcode 13) — parse error response
  *
- * Layout depends on sqlcode:
- *   -619: skip 4[+2 if Remove64KLimit] bytes, length-prefixed msg
- *   -368: nothing more (no message)
- *   0/-937/100: 5-byte fixed SQLState, length-prefixed msg (no offset)
- *   else: statementOffset (2 or 4 bytes per Remove64KLimit), msg
+ * Routine diagnostics follow the ordinary offset and message with a
+ * padded five-byte SQLSTATE and a second length-prefixed message.
  * ---------------------------------------------------------------- */
 
 sqli_status sqli_receive_error(sqli_conn_t *conn, int fd, sqli_result_t *r)
@@ -1162,23 +1226,23 @@ sqli_status sqli_receive_error(sqli_conn_t *conn, int fd, sqli_result_t *r)
         rc = read_str(conn, fd, msg, sizeof(msg));
         if (rc != SQLI_OK) return rc;
         sqli_log(SQLI_LOG_ERROR, "ERROR -619: %s", msg);
-    } else if (sqlcode == -368) {
-        sqli_log(SQLI_LOG_ERROR, "ERROR -368 (no message)");
-    } else if (sqlcode == 0 || sqlcode == -937 || sqlcode == 100) {
-        rc = read_exact(conn, fd, (uint8_t *)sqlstate, 5);
-        if (rc != SQLI_OK) return rc;
-        sqlstate[5] = '\0';
-        rc = read_str(conn, fd, msg, sizeof(msg));
-        if (rc != SQLI_OK) return rc;
-        sqli_log(SQLI_LOG_ERROR, "ERROR %d [%s]: %s (isamcode=%d)",
-                 sqlcode, sqlstate, msg, isamcode);
     } else {
         rc = drain_bytes(conn, fd, remove64k ? 4 : 2);
         if (rc != SQLI_OK) return rc;
-        rc = read_str(conn, fd, msg, sizeof(msg));
-        if (rc != SQLI_OK) return rc;
-        sqli_log(SQLI_LOG_ERROR, "ERROR %d isamcode=%d: %s",
-                 sqlcode, isamcode, msg);
+        if (sqlcode != -368) {
+            rc = read_str(conn, fd, msg, sizeof(msg));
+            if (rc != SQLI_OK) return rc;
+        }
+        if (sqlcode == 0 || sqlcode == -937) {
+            rc = read_exact(conn, fd, (uint8_t *)sqlstate, 5);
+            if (rc != SQLI_OK) return rc;
+            rc = drain_bytes(conn, fd, 1); /* SQLSTATE is even-padded. */
+            if (rc != SQLI_OK) return rc;
+            rc = read_str(conn, fd, msg, sizeof(msg));
+            if (rc != SQLI_OK) return rc;
+        }
+        sqli_log(SQLI_LOG_ERROR, "ERROR %d [%s] isamcode=%d: %s",
+                 sqlcode, sqlstate, isamcode, msg);
     }
 
     if (conn != NULL)
